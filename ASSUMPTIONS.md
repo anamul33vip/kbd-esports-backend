@@ -305,3 +305,20 @@ required" (that 400 made the app show "Error loading results").
 get_notice.php omits notice_text/notice_home when the notice is empty —
 the app shows the notice dialog whenever the key EXISTS (even ""), which
 made a blank dialog with only an Okay button.
+
+## 2026-12-08 11:05 — "Back to login" bug: /validate_token.php + /check_user_status.php
+- The v3.0 app's MainActivity.onResume() calls h1() -> g1(token) -> POST
+  /validate_token.php with JSON body {token, api_key} and NO Authorization
+  header. My backend's authUser() only read Bearer, so it ALWAYS 401'd.
+  The app's Volley error listener for that call is T0(), which calls H0()
+  (removes token/access_token/refresh_token, remember_me=false) and sends
+  the user to LoginPage. That is why the app went back to login on every
+  resume (dismissing the notice, returning from another app, tapping).
+  The 401 itself was silent (L0 is a no-op) — only the error listener
+  mattered. FIX: authUserFlexible() accepts the token from Bearer OR body
+  (token/access_token), and resolves a numeric user_id for
+  /check_user_status.php (the app sends {user_id} in the body, no Bearer;
+  its error listener J0 is a no-op so it never logged out, but returning the
+  real status is correct). /validate_token.php + /check_user_status.php now
+  use authUserFlexible. Banned/suspended users are still rejected on the
+  token path.

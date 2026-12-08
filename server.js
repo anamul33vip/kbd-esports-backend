@@ -293,6 +293,51 @@ function authUser(req) {
     });
   });
 }
+/* authUserFlexible(req, body) — the v3.0 app does NOT send an Authorization:
+ * Bearer header for /validate_token.php or /check_user_status.php. It sends
+ * the session token in the JSON BODY ({token, api_key}) for validate_token,
+ * and a numeric user_id ({user_id}) for check_user_status. authUser() only
+ * reads Bearer, so both calls always 401'd. On every MainActivity.onResume
+ * the app calls /validate_token.php; a 401 there hits the Volley error
+ * listener T0(), which calls H0() — removes token/access_token/refresh_token
+ * and sends the user back to Login. That is the "app keeps going back to
+ * login whenever I tap / switch apps" bug (2026-12-08). This helper accepts
+ * the token from Bearer OR from the body, and resolves a numeric user_id by
+ * scanning users for a matching numId(). Banned/suspended users are rejected
+ * on the token path (so validate_token still logs them out) but returned
+ * as-is on the numeric-id path (so check_user_status can report banned). */
+function authUserFlexible(req, body) {
+  var h = req.headers['authorization'] || '';
+  var m = /^Bearer\s+(.+)$/.exec(h);
+  var tok = m ? m[1] : null;
+  if (!tok && body) {
+    tok = body.token || body.access_token || null;
+    if (tok) { tok = String(tok); }
+  }
+  if (tok) {
+    return dbGet('/sessions/' + safeKey(tok)).then(function (s) {
+      if (!s || s.type !== 'access' || !s.user_id) { return null; }
+      if (s.expires_at && s.expires_at < nowMs()) { return null; }
+      return findUserById(s.user_id).then(function (u) {
+        if (!u || u.status === 'banned' || u.status === 'suspended') { return null; }
+        u._app = s.app || '';
+        return u;
+      });
+    });
+  }
+  if (body && body.user_id != null) {
+    var nid = parseInt(body.user_id, 10);
+    if (!isNaN(nid)) {
+      return dbList('/users').then(function (all) {
+        for (var i = 0; i < all.length; i++) {
+          if (numId(all[i].id) === nid) { return all[i]; }
+        }
+        return null;
+      });
+    }
+  }
+  return Promise.resolve(null);
+}
 function requireAuth(req, res) {
   return authUser(req).then(function (u) {
     if (!u) { errJson(res, 401, 'Authentication required'); return null; }
@@ -534,15 +579,18 @@ var userHandlers = {
     });
   },
 
-  /* POST /validate_token.php — Bearer */
-  'POST /validate_token.php': function (req, res) {
-    return authUser(req).then(function (u) {
+  /* POST /validate_token.php — the v3.0 app sends {token, api_key} in the
+   * JSON BODY (no Bearer header). authUser() alone always 401'd here, and
+   * the app's error listener T0() logs the user out on any failure — the
+   * "back to login" bug. Accept the token from Bearer OR body. */
+  'POST /validate_token.php': function (req, res, body) {
+    return authUserFlexible(req, body).then(function (u) {
       if (!u) { return errJson(res, 401, 'Invalid token', { valid: false }); }
       ok(res, { valid: true, user: publicUser(u) });
     });
   },
-  'GET /validate_token.php': function (req, res) {
-    return authUser(req).then(function (u) {
+  'GET /validate_token.php': function (req, res, body) {
+    return authUserFlexible(req, body).then(function (u) {
       if (!u) { return errJson(res, 401, 'Invalid token', { valid: false }); }
       ok(res, { valid: true, user: publicUser(u) });
     });
@@ -716,17 +764,20 @@ var userHandlers = {
     });
   },
 
-  /* GET/POST /check_user_status.php — Bearer */
-  'GET /check_user_status.php': function (req, res) {
-    return requireAuth(req, res).then(function (u) {
-      if (!u) { return; }
+  /* GET/POST /check_user_status.php — the v3.0 app sends {user_id} (numeric)
+   * in the JSON BODY (no Bearer header). Accept Bearer OR body token OR
+   * numeric user_id. A 401 here is ignored by the app (J0 is a no-op), but
+   * returning the real status is correct. */
+  'GET /check_user_status.php': function (req, res, body) {
+    return authUserFlexible(req, body).then(function (u) {
+      if (!u) { return errJson(res, 401, 'Unauthorized'); }
       ok(res, { status: u.status || 'active', banned: u.status === 'banned',
         suspended: u.status === 'suspended', active: u.status === 'active' });
     });
   },
-  'POST /check_user_status.php': function (req, res) {
-    return requireAuth(req, res).then(function (u) {
-      if (!u) { return; }
+  'POST /check_user_status.php': function (req, res, body) {
+    return authUserFlexible(req, body).then(function (u) {
+      if (!u) { return errJson(res, 401, 'Unauthorized'); }
       ok(res, { status: u.status || 'active', banned: u.status === 'banned',
         suspended: u.status === 'suspended', active: u.status === 'active' });
     });
