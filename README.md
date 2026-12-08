@@ -25,10 +25,12 @@ needed — there are no dependencies.
 | `MASTER_ADMIN_USER` | yes | Master admin username, seeded on first boot |
 | `MASTER_ADMIN_PASS` | yes | Master admin password (scrypt-hashed at seed, never stored plaintext) |
 | `KBD_DEV_OTP` | no (default 0) | `1` = include the password-reset OTP in the API response. **Testing only, never in production** (it would leak OTPs). |
-| `BREVO_API_KEY` | yes, for forgot-password email | Brevo transactional API key (app.brevo.com → Settings → SMTP & API → API Keys). Without it, `send_otp` answers 502 `EMAIL_NOT_CONFIGURED` instead of pretending the email was sent. |
-| `BREVO_SENDER_EMAIL` | no (default `anamulp587@gmail.com`) | Sender address, must be verified in Brevo (Senders, Domains & Dedicated IPs → Senders). |
-| `BREVO_SENDER_NAME` | no (default `KBD Esports`) | Display name on the OTP email. |
-| `BREVO_API_URL` | no | Override the Brevo v3 endpoint. Tests only. |
+| `MAILJET_API_KEY` | yes, for forgot-password email | Mailjet API key (app.mailjet.com → Account → API keys). Without it (or the secret), `send_otp` answers 502 `EMAIL_NOT_CONFIGURED` instead of pretending the email was sent. |
+| `MAILJET_SECRET_KEY` | yes, for forgot-password email | Mailjet secret key (same page). Basic-Auth password; never commit either key. |
+| `MAILJET_SENDER_EMAIL` | no (default `rifat1231234567809368@gmail.com`) | Sender address, must be verified in Mailjet (Account → Sender addresses). |
+| `MAILJET_SENDER_NAME` | no (default `KBD Esports`) | Display name on the OTP email. |
+| `MAILJET_API_URL` | no | Override the Mailjet v3.1 send endpoint. Tests only. |
+| `BREVO_API_KEY` / `BREVO_SENDER_EMAIL` / `BREVO_SENDER_NAME` / `BREVO_API_URL` | — | **ABANDONED 2026-12-08** — Brevo's verification email never arrived; see ASSUMPTIONS.md. These vars are no longer read. |
 
 ## HMAC (verified from the APK smali)
 

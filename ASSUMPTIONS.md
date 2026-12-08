@@ -441,3 +441,54 @@ made a blank dialog with only an Okay button.
 - NOTE: a live probe POST to api.brevo.com from this VM timed out awaiting an
   approval and was NOT performed; Brevo API reachability from Render is
   therefore unproven until the first real send after deploy.
+
+## 2026-12-08 16:20 — Forgot-password OTP email: Brevo ABANDONED, Mailjet wired in (send_otp)
+
+- WHY THE SWITCH: Brevo (commit e6a0ac3c) was never verified live — its
+  account-verification email never arrived at the Rifat Gmail after two
+  sends and 10+ minutes (inbox + spam checked, 2026-12-08 15:33-15:44), so
+  no Brevo account or API key ever existed. SendGrid/Twilio was then tried
+  and also abandoned: signup needs mandatory phone 2FA and SMS/voice
+  delivery failed to both of the user's numbers, and the Cloudflare
+  Turnstile check rejected the first browser (passed on a fresh browser).
+- MAILJET IS SET UP AND VERIFIED (2026-12-08, by the parent): free account
+  for rifat1231234567809368@gmail.com (Md Rifat), account activated, Free
+  plan (6,000 emails/month, 200/day), sender rifat1231234567809368@gmail.com
+  verified Active. API Key + Secret Key exist (parent holds them).
+- FIX: `sendOtpEmail` now uses the Mailjet Send API v3.1
+  (POST https://api.mailjet.com/v3.1/send, HTTP Basic Auth — API Key as
+  username, Secret Key as password, Base64 "key:secret", plain `fetch`,
+  zero new deps). Same Bengali subject 'KBD Esports — পাসওয়ার্ড রিসেট
+  কোড', body with the 6-digit code + 10-minute expiry. OTP generation,
+  storage, expiry, verify_otp and reset_password are unchanged.
+- HONEST FAILURE (unchanged): provider failure -> 502 `EMAIL_SEND_FAILED`;
+  no API key OR secret set -> 502 `EMAIL_NOT_CONFIGURED`; stored OTP row
+  dropped on failure; OTP never in the response in production (KBD_DEV_OTP=1
+  behaviour unchanged, testing only).
+- ENV (Render): `MAILJET_API_KEY` + `MAILJET_SECRET_KEY` (both required;
+  app.mailjet.com > Account > API keys — never commit them),
+  `MAILJET_SENDER_EMAIL` (default rifat1231234567809368@gmail.com — verified
+  in Mailjet: Account > Sender addresses), `MAILJET_SENDER_NAME` (default
+  'KBD Esports'), `MAILJET_API_URL` (tests only). Old `BREVO_*` vars are
+  no longer read by server.js.
+- STILL NEEDED BEFORE IT WORKS LIVE: set MAILJET_API_KEY + MAILJET_SECRET_KEY
+  in Render, deploy this commit, then send one real OTP to a test account
+  and confirm it arrives in the inbox before telling users it works. Until
+  the keys are set, live `send_otp` answers 502 `EMAIL_NOT_CONFIGURED`.
+- TESTED 2026-12-08 (local server on port 3100, stub Mailjet on
+  127.0.0.1:4002, live RTDB, test users mj_test_user / mj_fail_user):
+  32/32 checks passed — register -> send_otp (stub captured exactly one
+  email, correct To/subject/6-digit code matching the stored OTP, sender
+  rifat1231234567809368@gmail.com, Basic Auth header present) ->
+  verify_otp -> reset_password -> login with new password OK / old password
+  401; provider 401 -> 502 EMAIL_SEND_FAILED with no OTP leak and OTP row
+  dropped; no key -> 502 EMAIL_NOT_CONFIGURED; unknown email still 404.
+  All test rows wiped afterwards — verified clean. Real delivery to a live
+  inbox is NOT yet verified — after the keys + deploy, send one real OTP
+  and confirm it arrives before telling users it works.
+- RACE FIX found by this test: the failure handler dropped the stored OTP
+  row fire-and-forget (dbDelete without waiting), so in the no-key path —
+  which rejects synchronously, with no network round-trip — the 502 went
+  out before the delete landed and the row was briefly still readable.
+  The handler now awaits the delete before answering 502, so the drop is
+  guaranteed on every failure path. Response body/status unchanged.
