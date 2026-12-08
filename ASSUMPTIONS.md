@@ -70,17 +70,17 @@ refresh call sites (`/auth_login.php`, `/auth_refresh.php`).
    automatic verification, but no merchant API exists in the APK and the
    original server-side mechanism is unknown. Deposits stay `pending` until
    an admin approves. This is a deliberate, documented deviation.
-5. **Password reset sends the OTP by Gmail SMTP.** The OTP is generated
-   and stored server-side and emailed via smtp.gmail.com:587 (STARTTLS,
-   AUTH LOGIN) from the user's own Gmail with a Gmail App Password
-   (`GMAIL_USER` + `GMAIL_APP_PASSWORD`, Render env only), with a
-   one-time retry on port 465 with implicit TLS if the 587 TCP connect
-   itself fails (see the dated note at the end of this file). It is returned in
+5. **Password reset sends the OTP by Elastic Email (HTTPS API).** The OTP is generated
+   and stored server-side and emailed via POST
+   https://api.elasticemail.com/v2/email/send (form-encoded, API key,
+   `ELASTICEMAIL_API_KEY`, Render env only) from the verified sender
+   address (default rifat1231234567809368@gmail.com). It is returned in
    the response ONLY when `KBD_DEV_OTP=1`. The multi-step shape
    (`action: send_otp | verify_otp | reset_password`) is assumed; the
-   server also infers the step from the fields present. (Mailjet was the
-   sender 2026-12-08 16:20–18:28, then abandoned — see the dated section
-   at the end of this file; Brevo before it.)
+   server also infers the step from the fields present. (Gmail SMTP was
+   the sender 2026-12-08 18:28–19:30, then abandoned — Render egress
+   blocks outbound SMTP, see the dated section at the end of this file;
+   Mailjet before it, then Brevo.)
 6. **Leaderboard scoring**: all-time ranks by `wallet.amountwon`, monthly by
    `wallet.monthly_won`, which is accumulated on every prize payout. Note:
    `monthly_won` is never reset — a monthly reset job (or an admin action)
@@ -594,4 +594,61 @@ made a blank dialog with only an Okay button.
   ports dead -> 502 EMAIL_SEND_FAILED with both attempts logged and the
   OTP row dropped. All test rows wiped afterwards — verified clean.
   Real delivery to a live inbox is STILL not verified — after deploy,
+  send one real OTP and confirm it arrives before telling users it works.
+
+## 2026-12-08 19:30 — Forgot-password OTP email: Gmail SMTP ABANDONED, Elastic Email HTTPS API wired in (send_otp)
+
+- WHY THE SWITCH: Gmail SMTP (commit e6d8be7b, deployed live 18:40) never
+  delivered a real OTP — every live send_otp test returned 502
+  EMAIL_SEND_FAILED, and the Render log showed the TCP connect to
+  smtp.gmail.com failing as `ETIMEDOUT: socket error` on BOTH port 587
+  (STARTTLS) and port 465 (implicit TLS fallback), ~2s after the connect
+  attempt, even after the whole-attempt timeout was raised 15s -> 30s
+  (commit 9bceba77). A fast ETIMEDOUT on both ports is Render egress
+  blocking outbound SMTP, not a password or timeout problem — the App
+  Password was never the issue (auth is never reached when connect fails).
+  Direct SMTP from this Render service cannot work.
+- ELASTIC EMAIL IS THE LIVE PATH NOW: free account for
+  rifat1231234567809368@gmail.com (Md Rifat), account activated, sender
+  rifat1231234567809368@gmail.com Verified, API key "KBD Esports OTP"
+  with "Send email via HTTP" permission. No API key value is recorded
+  anywhere — it must be set as a Render env var only.
+- FIX: `sendOtpEmail` now sends via the Elastic Email Send API v2
+  (POST https://api.elasticemail.com/v2/email/send,
+  application/x-www-form-urlencoded, fields apikey/from/fromName/to/
+  subject/bodyHtml/bodyText/isTransactional=true), zero new deps (Node
+  built-in `https` only). The SMTP client code (net + tls, EHLO/STARTTLS/
+  AUTH LOGIN, 465 fallback) is removed entirely — no SMTP fallback is
+  kept. Same Bengali subject 'KBD Esports — পাসওয়ার্ড রিসেট কোড', body
+  with the 6-digit code + 10-minute expiry. OTP generation, storage,
+  expiry, verify_otp and reset_password are unchanged.
+- HONEST FAILURE (unchanged): provider failure -> 502 `EMAIL_SEND_FAILED`
+  with one `[elasticemail] send failed status=<http status> reply=<API
+  response text>` log line (API key and OTP never logged); no
+  ELASTICEMAIL_API_KEY set -> 502 `EMAIL_NOT_CONFIGURED`; stored OTP row
+  dropped on failure (delete awaited before answering); OTP never in the
+  response in production (KBD_DEV_OTP=1 behaviour unchanged, testing only).
+- ENV (Render): `ELASTICEMAIL_API_KEY` (required), `ELASTICEMAIL_FROM`
+  (default rifat1231234567809368@gmail.com — must be the verified sender),
+  `ELASTICEMAIL_FROM_NAME` (default 'KBD Esports'), `ELASTICEMAIL_API_URL`
+  (tests only). Old `GMAIL_*` vars are no longer read by server.js and
+  should be removed from Render (or left unset — they are ignored).
+- STILL NEEDED BEFORE IT WORKS LIVE: set ELASTICEMAIL_API_KEY (+ FROM /
+  FROM_NAME) in Render, deploy this commit, then send one real OTP to a
+  test account and confirm it arrives in the inbox before telling users
+  it works. Until the key is set, live `send_otp` answers 502
+  `EMAIL_NOT_CONFIGURED`.
+- TESTED 2026-12-08 (test_elasticemail.js, local server on port 3100,
+  stub Elastic Email API on 127.0.0.1:4003/v2/email/send, live RTDB,
+  test users ee_test_user / ee_fail_user): 42/42 checks passed —
+  register -> send_otp (stub received exactly one form-encoded request,
+  correct to/from/fromName/Bengali subject/isTransactional=true, 6-digit
+  code in bodyText + bodyHtml matching the stored OTP, no OTP leak in
+  the response, no API key or OTP in the server log) -> verify_otp ->
+  reset_password -> login with new password OK / old password 401; API
+  failure (400 success:false and 500) -> 502 EMAIL_SEND_FAILED with
+  `[elasticemail] send failed status=...` logged, no OTP leak, OTP row
+  dropped; no API key -> 502 EMAIL_NOT_CONFIGURED; unknown email still
+  404. All test rows wiped afterwards — verified clean. Real delivery
+  to a live inbox is NOT yet verified — after the env vars + deploy,
   send one real OTP and confirm it arrives before telling users it works.

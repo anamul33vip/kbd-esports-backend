@@ -25,12 +25,11 @@ needed — there are no dependencies.
 | `MASTER_ADMIN_USER` | yes | Master admin username, seeded on first boot |
 | `MASTER_ADMIN_PASS` | yes | Master admin password (scrypt-hashed at seed, never stored plaintext) |
 | `KBD_DEV_OTP` | no (default 0) | `1` = include the password-reset OTP in the API response. **Testing only, never in production** (it would leak OTPs). |
-| `GMAIL_USER` | yes, for forgot-password email | Gmail address that sends the OTP mail (also the SMTP login). The user's own Gmail. |
-| `GMAIL_APP_PASSWORD` | yes, for forgot-password email | Gmail App Password (Google Account → Security → 2-Step Verification → App passwords). **NOT the account password.** Without it (or `GMAIL_USER`), `send_otp` answers 502 `EMAIL_NOT_CONFIGURED` instead of pretending the email was sent. Never commit it. |
-| `GMAIL_SENDER_EMAIL` | no (default `GMAIL_USER`) | From address on the OTP email. Must be the Gmail account itself or an address it may send as. |
-| `GMAIL_SENDER_NAME` | no (default `KBD Esports`) | Display name on the OTP email. |
-| `GMAIL_SMTP_HOST` / `GMAIL_SMTP_PORT` / `GMAIL_SMTP_FALLBACK_PORT` | no (defaults `smtp.gmail.com` / `587` / `465`) | SMTP overrides. Tests only. The fallback port is retried once with implicit TLS if the 587 connect itself fails. |
-| `GMAIL_SMTP_NO_TLS` / `GMAIL_SMTP_TLS_INSECURE` | no | Tests only — skip STARTTLS / accept a self-signed cert. **Never set in production.** |
+| `ELASTICEMAIL_API_KEY` | yes, for forgot-password email | Elastic Email API key with "Send email via HTTP" permission (elasticemail.com → Settings → API). Without it, `send_otp` answers 502 `EMAIL_NOT_CONFIGURED` instead of pretending the email was sent. Never commit it. |
+| `ELASTICEMAIL_FROM` | no (default `rifat1231234567809368@gmail.com`) | Verified sender address on the OTP email. Must be verified in Elastic Email. |
+| `ELASTICEMAIL_FROM_NAME` | no (default `KBD Esports`) | Display name on the OTP email. |
+| `ELASTICEMAIL_API_URL` | no (default `https://api.elasticemail.com/v2/email/send`) | Send-API endpoint. Tests only. |
+| `GMAIL_USER` / `GMAIL_APP_PASSWORD` / `GMAIL_SENDER_EMAIL` / `GMAIL_SENDER_NAME` / `GMAIL_SMTP_HOST` / `GMAIL_SMTP_PORT` / `GMAIL_SMTP_FALLBACK_PORT` / `GMAIL_SMTP_NO_TLS` / `GMAIL_SMTP_TLS_INSECURE` | — | **ABANDONED 2026-12-08** — Gmail SMTP is dead on Render: the TCP connect to smtp.gmail.com times out (ETIMEDOUT) on both port 587 and port 465; Render egress blocks outbound SMTP. See ASSUMPTIONS.md. These vars are no longer read. |
 | `MAILJET_API_KEY` / `MAILJET_SECRET_KEY` / `MAILJET_SENDER_EMAIL` / `MAILJET_SENDER_NAME` / `MAILJET_API_URL` | — | **ABANDONED 2026-12-08** — Mailjet suspended sending on the account (API error mj-0001); see ASSUMPTIONS.md. These vars are no longer read. |
 | `BREVO_API_KEY` / `BREVO_SENDER_EMAIL` / `BREVO_SENDER_NAME` / `BREVO_API_URL` | — | **ABANDONED 2026-12-08** — Brevo's verification email never arrived; see ASSUMPTIONS.md. These vars are no longer read. |
 
