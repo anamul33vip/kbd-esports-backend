@@ -2,7 +2,7 @@
  *
  * Storage: Firebase Realtime Database REST (as-anamul project), subtree
  * adwatch/cfg/kbd/. No secret is stored in code or in RTDB.
- * Env vars: KBD_API_KEY, MASTER_ADMIN_USER, MASTER_ADMIN_PASS, PORT.
+ * Env vars: KBD_API_KEY, KBD_API_KEY_2 (second app key), MASTER_ADMIN_USER, MASTER_ADMIN_PASS, PORT.
  *
  * HMAC (verified from smali LoginPage.D0 / y4/Q.h):
  *   signature = Base64(HMAC-SHA256(apiKey, endpointPath + timestampMillis + rawJsonBody))
@@ -19,6 +19,10 @@ var querystring = require('querystring');
 
 var PORT = parseInt(process.env.PORT || '3000', 10);
 var API_KEY = process.env.KBD_API_KEY || '';
+// Second app key: the older KBD app (com.limited.khelobangladesh v3.0, DIP BRO
+// cert) signs HMAC with a DIFFERENT static apiKey than the .managed app.
+// When KBD_API_KEY_2 is set, HMAC + API-Key header accept EITHER key.
+var API_KEY2 = process.env.KBD_API_KEY_2 || '';
 var MASTER_USER = process.env.MASTER_ADMIN_USER || '';
 var MASTER_PASS = process.env.MASTER_ADMIN_PASS || '';
 var DEV_OTP = process.env.KBD_DEV_OTP === '1'; // include reset OTP in response (testing only)
@@ -119,7 +123,8 @@ function hmacSign(data, key) {
 }
 function verifyHmac(req, path, rawBody) {
   // Returns {ok:true} or {ok:false, reason}. Only enforced when API_KEY is set.
-  if (!API_KEY) { return { ok: true, reason: 'no-key-configured' }; }
+  // Accepts a signature made with API_KEY or (if set) API_KEY2.
+  if (!API_KEY && !API_KEY2) { return { ok: true, reason: 'no-key-configured' }; }
   var ts = req.headers['x-timestamp'];
   var sig = req.headers['x-signature'];
   if (!ts || !sig) { return { ok: false, reason: 'missing X-Timestamp/X-Signature' }; }
@@ -127,20 +132,26 @@ function verifyHmac(req, path, rawBody) {
   if (isNaN(t) || Math.abs(nowMs() - t) > 10 * 60 * 1000) {
     return { ok: false, reason: 'timestamp out of range' };
   }
-  var expect = hmacSign(path + ts + (rawBody || ''), API_KEY);
-  var a = Buffer.from(sig, 'utf8'), b = Buffer.from(expect, 'utf8');
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-    return { ok: false, reason: 'bad signature' };
+  var keys = [];
+  if (API_KEY) { keys.push(API_KEY); }
+  if (API_KEY2) { keys.push(API_KEY2); }
+  var a = Buffer.from(sig, 'utf8');
+  for (var i = 0; i < keys.length; i++) {
+    var expect = hmacSign(path + ts + (rawBody || ''), keys[i]);
+    var b = Buffer.from(expect, 'utf8');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return { ok: true };
+    }
   }
-  return { ok: true };
+  return { ok: false, reason: 'bad signature' };
 }
 function checkApiKeyHeader(req) {
   // CachedAPIHelper sends API-Key. If present and wrong -> reject. If absent -> allow
   // (authenticated calls may carry only Bearer). If no key configured -> allow.
-  if (!API_KEY) { return true; }
+  if (!API_KEY && !API_KEY2) { return true; }
   var k = req.headers['api-key'];
   if (k === undefined) { return true; }
-  return k === API_KEY;
+  return k === API_KEY || (API_KEY2 && k === API_KEY2);
 }
 
 /* ---------------- users / sessions ---------------- */
@@ -1959,7 +1970,7 @@ var server = http.createServer(function (req, res) {
 
 server.listen(PORT, function () {
   console.log('[kbd] listening on port ' + PORT);
-  console.log('[kbd] API key ' + (API_KEY ? 'configured' : 'NOT SET (HMAC verification disabled)'));
+  console.log('[kbd] API key ' + (API_KEY ? 'configured' : 'NOT SET (HMAC verification disabled)') + (API_KEY2 ? ' + second app key configured' : ''));
   seedIfNeeded().then(seedMasterAdmin).catch(function (e) {
     console.error('[boot] seed error:', e.message);
   });

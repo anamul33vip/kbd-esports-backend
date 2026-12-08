@@ -134,3 +134,11 @@ refresh call sites (`/auth_login.php`, `/auth_refresh.php`).
   app's field spellings deviceid and referedperson, and echoes device_id.
 - Only registration is form-encoded (verified by grepping all app smali);
   every other app request is application/json.
+
+## Dual-key HMAC (2026-12-08) — second KBD app
+- The older KBD app (com.limited.khelobangladesh v3.0, DIP BRO cert) signs HMAC
+  with a DIFFERENT static apiKey than the .managed app. server.js now accepts
+  a second key via env var KBD_API_KEY_2: verifyHmac and checkApiKeyHeader
+  accept a signature/header matching EITHER KBD_API_KEY or KBD_API_KEY_2.
+  Set KBD_API_KEY_2 in Render before deploying, or the second app's logins
+  will 401 INVALID_SIGNATURE. Key values are never stored in code or repo.
