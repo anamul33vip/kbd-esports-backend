@@ -62,7 +62,8 @@ var DEV_OTP = process.env.KBD_DEV_OTP === '1'; // include reset OTP in response 
  *   GMAIL_APP_PASSWORD — a Gmail App Password (Google Account > Security >
  *     2-Step Verification > App passwords). NOT the account password.
  *     Render env only; never commit it, never log it, never put it in
- *     an error message.
+ *     an error message. All whitespace is stripped on read, so a value
+ *     pasted with spaces still works.
  *   GMAIL_SENDER_EMAIL — From address; default GMAIL_USER. (Must be the
  *     Gmail account itself or an address it is allowed to send as.)
  *   GMAIL_SENDER_NAME — default 'KBD Esports'.
@@ -84,7 +85,7 @@ var DEV_OTP = process.env.KBD_DEV_OTP === '1'; // include reset OTP in response 
 var net = require('net');
 var tls = require('tls');
 var GMAIL_USER = process.env.GMAIL_USER || '';
-var GMAIL_APP_PASSWORD = process.env.GMAIL_APP_PASSWORD || '';
+var GMAIL_APP_PASSWORD = (process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '');
 var GMAIL_SENDER_EMAIL = process.env.GMAIL_SENDER_EMAIL || GMAIL_USER;
 var GMAIL_SENDER_NAME = process.env.GMAIL_SENDER_NAME || 'KBD Esports';
 var GMAIL_SMTP_HOST = process.env.GMAIL_SMTP_HOST || 'smtp.gmail.com';
@@ -143,7 +144,10 @@ function buildOtpMessage(to, otp) {
 /* One SMTP send: EHLO -> STARTTLS -> EHLO -> AUTH LOGIN -> MAIL FROM ->
  * RCPT TO -> DATA -> QUIT. Resolves on the 250 after DATA; any failure
  * (connect, greeting, TLS, auth, recipient, DATA) rejects with
- * EMAIL_SEND_FAILED. Credentials are never logged or put in errors. */
+ * EMAIL_SEND_FAILED. Every failure also logs one console.error
+ * '[smtp] send failed ...' line (stage + SMTP code + server message) so
+ * the real Gmail error is visible in Render logs. Credentials are never
+ * logged or put in errors. */
 function smtpSendMail(from, to, data) {
   return new Promise(function (resolve, reject) {
     var settled = false;
@@ -151,6 +155,20 @@ function smtpSendMail(from, to, data) {
     var buf = '';
     var pending = [];
     var replyLines = [];
+    /* Diagnosis for the real Gmail send: the stage we were in when the
+     * failure happened, and the last SMTP reply (code + server text).
+     * Render logs show nothing today because nothing logs the mailer
+     * error — every failure path below goes through fail(), which logs
+     * one [smtp] line. NEVER log credentials or the OTP: only the
+     * server's reply text is logged, never anything we sent (the AUTH
+     * payloads are base64 credentials). */
+    var stage = 'connect';
+    var lastReply = null;
+    function logSmtpFailure(msg) {
+      var rep = lastReply ? (lastReply.code + ' ' + lastReply.text) : '-';
+      console.error('[smtp] send failed stage=' + stage + ' reply=' +
+        String(rep).replace(/[\r\n]+/g, ' | ').slice(0, 300) + ' error=' + msg);
+    }
     function settle(fn, arg) {
       if (settled) { return; }
       settled = true;
@@ -159,6 +177,7 @@ function smtpSendMail(from, to, data) {
       fn(arg);
     }
     function fail(msg) {
+      logSmtpFailure(msg);
       var err = new Error(msg);
       err.code = 'EMAIL_SEND_FAILED';
       settle(reject, err);
@@ -171,6 +190,7 @@ function smtpSendMail(from, to, data) {
       var code = parseInt(m[1], 10);
       var text = replyLines.join('\n');
       replyLines = [];
+      lastReply = { code: code, text: text };
       var w = pending.shift();
       if (w) { w({ code: code, text: text }); }
     }
@@ -198,8 +218,13 @@ function smtpSendMail(from, to, data) {
     function writeLine(s) { sock.write(s + '\r\n'); }
     function expect(code, what) {
       return function (r) {
+        stage = what;
         if (r.code !== code) {
-          throw new Error('smtp ' + what + ' failed: ' + r.code);
+          /* Include the server's message text in the error so the Render
+           * log line shows WHY Gmail refused (e.g. 535 BadCredentials);
+           * the text is the server's reply only, never a credential. */
+          throw new Error('smtp ' + what + ' failed: ' + r.code + ' ' +
+            String(r.text).replace(/[\r\n]+/g, ' | ').slice(0, 300));
         }
         return r;
       };
@@ -248,6 +273,7 @@ function smtpSendMail(from, to, data) {
       writeLine('DATA');
       return readReply().then(expect(354, 'DATA'));
     }).then(function () {
+      stage = 'DATA send';
       sock.write(data + '\r\n.\r\n');
       return readReply().then(expect(250, 'DATA send'));
     }).then(function () {
