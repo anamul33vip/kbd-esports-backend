@@ -917,6 +917,15 @@ var userHandlers = {
           var joined = parts.some(function (p) { return p.user_id === u.id && p.match_id === m.id; });
           if (!joined) { return errJson(res, 403, 'You have not joined this match'); }
           if (!m.room_id) { return errJson(res, 404, 'Room details not released yet'); }
+          /* v1.3 (G2): honour the release time the admin set. The room is
+           * hidden until room_released_at (ISO) is reached. An unparseable
+           * value releases immediately (fail open — never breaks old rooms). */
+          if (m.room_released_at) {
+            var rel = Date.parse(String(m.room_released_at));
+            if (!isNaN(rel) && rel > Date.now()) {
+              return errJson(res, 404, 'Room details not released yet');
+            }
+          }
           ok(res, { roomid: m.room_id, room_id: m.room_id,
             room_password: m.room_password || '', roompassword: m.room_password || '',
             matchno: m.matchno, matchtitle: m.matchtitle || '', matchjoin: m.matchjoin || '' });
@@ -1153,7 +1162,7 @@ var userHandlers = {
         bkash_number: p.bkash || '',
         nagad_number: p.nagad || '',
         rocket_number: p.rocket || '',
-        addmoney: ins.addmoney || ins.bkash_send_money_guide || '',
+        addmoney: ins.addmoney || '',
         roomid: ins.roomid || '',
         matchjoin: ins.matchjoin || '',
         bkash_merchant: p.bkash_merchant || ''
@@ -1390,7 +1399,13 @@ var userHandlers = {
         date: a.date || '', force_update: !!a.force_update,
         update_available: String(latestVer) !== APP_VERSION,
         update_info: { applink: a.link || '', changes: a.changelogs || '',
-          appversion: '3.0', appmaintenance: !!s.maintenance,
+          /* v1.3 (G4): force_update must reach the v3.0 app, which reads
+           * ONLY update_info.appversion. When force_update is on, put the
+           * stored latest version here so the app shows its update dialog
+           * (with the admin's link); when off, keep '3.0' (no dialog). */
+          appversion: a.force_update ? (a.latest_version || '3.0') : '3.0',
+          force_update: !!a.force_update,
+          appmaintenance: !!s.maintenance,
           message: '', timeanddate: a.date || '' } });
     });
   },
@@ -1960,6 +1975,13 @@ var adminHandlers = {
       return dbList('/withdrawals').then(function (list) {
         if (query.status) { list = list.filter(function (w) { return w.status === query.status; }); }
         list.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        /* v1.3 (G1): withdrawals store the number as `mobile_number`
+         * (request_withdraw_yes), but the Admin reads `account_number` —
+         * alias it so the admin can see the number to pay to. */
+        list = list.map(function (w) {
+          w.account_number = w.account_number || w.mobile_number || '';
+          return w;
+        });
         ok(res, { withdrawals: list, total: list.length });
       });
     });
@@ -1970,6 +1992,7 @@ var adminHandlers = {
       if (!a) { return; }
       return dbGet('/withdrawals/' + safeKey(id)).then(function (w) {
         if (!w) { return errJson(res, 404, 'Withdrawal not found'); }
+        w.account_number = w.account_number || w.mobile_number || '';
         ok(res, { withdrawal: w });
       });
     });

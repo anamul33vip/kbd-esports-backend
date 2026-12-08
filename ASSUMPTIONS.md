@@ -322,3 +322,23 @@ made a blank dialog with only an Okay button.
   real status is correct). /validate_token.php + /check_user_status.php now
   use authUserFlexible. Banned/suspended users are still rejected on the
   token path.
+
+## 2026-12-08 11:40 — Admin v1.3 audit gaps G1–G4 (fixed)
+- G1: The Admin's Withdrawals screen reads `account_number`, but withdrawals
+  are stored with `mobile_number` (from /request_withdraw_yes.php), so every
+  row showed "অ্যাকাউন্ট: -" and the admin could never see the number to pay
+  to. FIX: GET /admin/withdrawals.php (list) and GET /admin/withdrawals/{id}.php
+  now alias `account_number = mobile_number || ''` on the returned records.
+- G2: Room `release_at` was a placebo — stored as `room_released_at` but never
+  read anywhere, so /get_room_details.php returned the room as soon as
+  room_id existed. FIX: get_room_details returns 404 "Room details not
+  released yet" while room_released_at (ISO) is in the future. An unparseable
+  value releases immediately (fail open, old rooms unaffected).
+- G3: GET /paymentinstruction.php returned `addmoney: ins.addmoney ||
+  ins.bkash_send_money_guide`, leaking a seed guide sentence into a field the
+  app treats as a link. FIX: `addmoney: ins.addmoney || ''`.
+- G4: `force_update` never reached the v3.0 app, which reads ONLY
+  update_info.appversion (hardcoded '3.0' = up-to-date). FIX: when
+  force_update is on, update_info.appversion is the stored latest_version so
+  the v3.0 app shows its update dialog with the admin's link; when off it
+  stays '3.0' (no dialog). update_info also carries force_update now.
