@@ -283,3 +283,25 @@ refresh call sites (`/auth_login.php`, `/auth_refresh.php`).
   "Withdrawal Failed" dialog; HTTP 4xx + {"error":...} shows a
   "Dear User" dialog with the message. Daily-limit rejections use 400
   + error_code, so the message reaches the user.
+
+## 2026-12-08 09:45 — Q0 match contract (v1.3 fix)
+The User app's match model Q0 (used by BOTH the match list and the Results
+list) does getInt/getString on these fields and THROWS if any is missing
+or wrong-typed, breaking the whole list: id:int, date:string, joined:int,
+gametype:int (card-thumbnail code 0=BR Regular, 1=Lone Wolf 2v2, 2=Clash
+Squad, 3=CS 2v2, 4=BR Solo/Survival, 5=Lone Wolf 1v1, 6=Valorant — from the
+app's packed-switch on gametype -> drawable), isLive/isResult/
+isTournament/registration:int (0/1), limit_players:int, map:string,
+matchentryfee:int, matchtitle:string, matchtype:string, perkill:int,
+time:string, totalwinprize:STRING, version:string, whatsapplink:string,
+winprize:int, matchno:int. matchPublic now returns this contract (User
+mode); the Admin APK reads id/gametype as strings for its edit URLs and
+display, so Admin endpoints use matchPublic(m, true) which keeps those
+two as strings. matchno is now generated numeric (6-digit) — a "KBD..."
+string matchno broke Q0.getInt and the join flow (which sends matchno
+back as an int). get_results.php without matchno now returns the results
+LIST {matches:[Q0 matches with results]} instead of 400 "matchno is
+required" (that 400 made the app show "Error loading results").
+get_notice.php omits notice_text/notice_home when the notice is empty —
+the app shows the notice dialog whenever the key EXISTS (even ""), which
+made a blank dialog with only an Okay button.

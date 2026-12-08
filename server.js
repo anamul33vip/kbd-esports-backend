@@ -409,20 +409,61 @@ function normMethod(m) {
   if (m === 'rocket') { return 'rocket'; }
   return m;
 }
-function matchPublic(m) {
+/* Match thumbnail code the app uses (from the app's packed-switch on the
+ * gametype int -> card drawable): 0=BR Regular, 1=Lone Wolf 2v2,
+ * 2=Clash Squad, 3=CS 2v2, 4=BR Solo/Survival, 5=Lone Wolf 1v1,
+ * 6=Valorant. Derived from the matchtype string. */
+function gametypeCode(m) {
+  var mt = String(m.matchtype || m.type || '').toLowerCase();
+  if (/lone\s*wolf/.test(mt) && /2v2|2\s*v\s*2/.test(mt)) { return 1; }
+  if (/clash/.test(mt)) { return 2; }
+  if (/cs\s*2v2|2v2/.test(mt)) { return 3; }
+  if (/survival|solo/.test(mt)) { return 4; }
+  if (/lone\s*wolf/.test(mt) && /1v1|1\s*v\s*1/.test(mt)) { return 5; }
+  if (/valorant/.test(mt)) { return 6; }
+  return 0;
+}
+function matchPublic(m, forAdmin) {
+  /* Q0 (the User app's match model, used by BOTH the match list and the
+   * results list) REQUIRES these fields with these exact types — its
+   * getInt/getString calls THROW if a field is missing or wrong-typed,
+   * which breaks the whole list (proven by smali audit 2026-12-08):
+   *   id:int, date:string, joined:int, gametype:int (thumbnail code above),
+   *   isLive/isResult/isTournament/registration:int (0/1),
+   *   limit_players:int, map:string, matchentryfee:int, matchtitle:string,
+   *   matchtype:string, perkill:int, time:string, totalwinprize:STRING,
+   *   version:string, whatsapplink:string, winprize:int, matchno:int.
+   * The Admin APK reads id/gametype as STRINGS (optString) for its
+   * edit/delete URLs and display, so forAdmin=true keeps those two as
+   * strings. Everything else is type-tolerant (optInt/optString). */
+  var matchnoInt = parseInt(String(m.matchno || ''), 10);
+  if (isNaN(matchnoInt)) { matchnoInt = numId(m.id || m.matchno || ''); }
+  var st = String(m.status || 'upcoming');
   return {
-    id: m.id, matchno: m.matchno, matchtitle: m.matchtitle || m.title || '',
+    id: forAdmin ? m.id : numId(m.id),
+    matchno: forAdmin ? String(m.matchno || '') : matchnoInt,
+    matchno_str: String(m.matchno || ''),
+    matchtitle: m.matchtitle || m.title || '',
     title: m.matchtitle || m.title || '',
-    gametype: m.gametype || '', game_type: m.gametype || '',
+    gametype: forAdmin ? (m.gametype || '') : gametypeCode(m),
+    game_type: m.gametype || '',
     matchtype: m.matchtype || '', type: m.matchtype || '',
     entryfee: num(m.entryfee, 0), matchentryfee: num(m.entryfee, 0),
-    winprize: num(m.winprize, 0), totalwinprize: num(m.totalwinprize, m.winprize || 0),
+    winprize: num(m.winprize, 0), totalwinprize: String(num(m.totalwinprize, m.winprize || 0)),
     perkill: num(m.perkill, 0), prize: num(m.winprize, 0),
     timeanddate: m.timeanddate || '', date: m.date || '', time: m.time || '',
     map: m.map || '', entrytype: m.entrytype || '',
     limit_players: int(m.limit_players, m.slots || 0), slots: int(m.slots, m.limit_players || 0),
-    joined: int(m.joined, 0), status: m.status || 'upcoming',
-    prizes: m.prizes || [], roomid: m.room_id || '', matchjoin: m.matchjoin || '',
+    joined: int(m.joined, 0), status: st,
+    isLive: st === 'live' ? 1 : 0,
+    isResult: m.results_submitted ? 1 : 0,
+    isTournament: 0,
+    registration: (st === 'upcoming' || st === 'live') ? 1 : 0,
+    version: '3.0', whatsapplink: '',
+    image: m.image || '',
+    prizes: m.prizes || [], roomid: m.room_id || '', room_id: m.room_id || '',
+    password: m.room_password || '',
+    playervisibility: 'on', matchjoin: m.matchjoin || '',
     created_at: m.created_at || ''
   };
 }
@@ -697,7 +738,7 @@ var userHandlers = {
     var limit = Math.max(1, Math.min(100, int(query.limit, 20)));
     return getMatchesList(query).then(function (list) {
       var slice = list.slice((page - 1) * limit, page * limit);
-      ok(res, { matches: slice.map(matchPublic), total: list.length,
+      ok(res, { matches: slice.map(function (m) { return matchPublic(m); }), total: list.length,
         page: page, limit: limit });
     });
   },
@@ -706,7 +747,7 @@ var userHandlers = {
     var limit = Math.max(1, Math.min(100, int(body.limit, 20)));
     return getMatchesList(body).then(function (list) {
       var slice = list.slice((page - 1) * limit, page * limit);
-      ok(res, { matches: slice.map(matchPublic), total: list.length,
+      ok(res, { matches: slice.map(function (m) { return matchPublic(m); }), total: list.length,
         page: page, limit: limit });
     });
   },
@@ -714,7 +755,7 @@ var userHandlers = {
   /* GET /get_live_matches.php */
   'GET /get_live_matches.php': function (req, res) {
     return getMatchesList({ status: 'live' }).then(function (list) {
-      ok(res, { matches: list.map(matchPublic), total: list.length });
+      ok(res, { matches: list.map(function (m) { return matchPublic(m); }), total: list.length });
     });
   },
 
@@ -838,12 +879,37 @@ var userHandlers = {
     var matchno = String(query.matchno || '');
     return resultsFor(matchno, res);
   },
-  /* GET/POST /get_results.php — Body/query: matchno */
+  /* GET/POST /get_results.php
+   * Two modes (both used by the User app):
+   *  - WITH matchno: single match's result (SeeResultView) -> resultsFor.
+   *  - WITHOUT matchno: the Results LIST tab (x4/s) calls
+   *    /get_results.php?gametype=&page=&limit= and expects
+   *    {matches:[...]} where each item is a Q0 match object (matchPublic)
+   *    for matches with published results. A 400 here made the app show
+   *    "Error loading results" (seen on device 2026-12-08). */
   'GET /get_results.php': function (req, res, body, raw, query) {
-    return resultsFor(String(query.matchno || ''), res);
+    var mno = String(query.matchno || '');
+    if (mno) { return resultsFor(mno, res); }
+    var page = Math.max(1, int(query.page, 1));
+    var limit = Math.max(1, Math.min(100, int(query.limit, 20)));
+    return getMatchesList(query).then(function (list) {
+      var done = list.filter(function (m) { return m.results_submitted; });
+      var slice = done.slice((page - 1) * limit, page * limit);
+      ok(res, { matches: slice.map(function (m) { return matchPublic(m); }),
+        total: done.length, page: page, limit: limit });
+    });
   },
   'POST /get_results.php': function (req, res, body) {
-    return resultsFor(String(body.matchno || ''), res);
+    var mno = String(body.matchno || '');
+    if (mno) { return resultsFor(mno, res); }
+    var page = Math.max(1, int(body.page, 1));
+    var limit = Math.max(1, Math.min(100, int(body.limit, 20)));
+    return getMatchesList(body).then(function (list) {
+      var done = list.filter(function (m) { return m.results_submitted; });
+      var slice = done.slice((page - 1) * limit, page * limit);
+      ok(res, { matches: slice.map(function (m) { return matchPublic(m); }),
+        total: done.length, page: page, limit: limit });
+    });
   },
 
   /* GET /get_total_match_count.php
@@ -1177,8 +1243,14 @@ var userHandlers = {
         var latest = active.length ? active[active.length - 1] : null;
         var text = latest ? (latest.text || latest.notice_text || '') : '';
         var diamond = latest ? (latest.diamond || '') : '';
-        ok(res, { notice_text: text, notice_home: text, diamond: diamond,
-          notices: active, data: active });
+        /* The app shows the notice dialog whenever the response HAS the
+         * "notice_text" key (has() is true even for ""), so an empty
+         * notice produced a blank dialog with only an Okay button (seen
+         * on device 2026-12-08). Omit both text keys when there is no
+         * notice; the ticker/diamond readers tolerate a missing key. */
+        var out = { diamond: diamond, notices: active, data: active };
+        if (text) { out.notice_text = text; out.notice_home = text; }
+        ok(res, out);
       });
     });
   },
@@ -1890,7 +1962,7 @@ var adminHandlers = {
       if (!a) { return; }
       return dbList('/matches').then(function (list) {
         list.sort(function (x, y) { return String(x.timeanddate || '').localeCompare(String(y.timeanddate || '')); });
-        ok(res, { matches: list.map(matchPublic), total: list.length });
+        ok(res, { matches: list.map(function (m) { return matchPublic(m, true); }), total: list.length });
       });
     });
   },
@@ -1898,7 +1970,7 @@ var adminHandlers = {
     return requireAdmin(req, res, 'matches').then(function (a) {
       if (!a) { return; }
       return createMatch(body, a).then(function (m) {
-        ok(res, { match: matchPublic(m), message: 'Match created' });
+        ok(res, { match: matchPublic(m, true), message: 'Match created' });
       }).catch(function (e) { errJson(res, 400, e.message); });
     });
   },
@@ -1908,7 +1980,7 @@ var adminHandlers = {
       if (!a) { return; }
       return dbGet('/matches/' + safeKey(id)).then(function (m) {
         if (!m) { return errJson(res, 404, 'Match not found'); }
-        ok(res, { match: matchPublic(m) });
+        ok(res, { match: matchPublic(m, true) });
       });
     });
   },
@@ -1932,7 +2004,7 @@ var adminHandlers = {
           delete copy.id; delete copy.matchno; delete copy.room_id; delete copy.room_password;
           copy.joined = 0; copy.status = 'upcoming'; copy.results_submitted = false;
           return createMatch(copy, a).then(function (nm) {
-            ok(res, { match: matchPublic(nm), message: 'Match duplicated' });
+            ok(res, { match: matchPublic(nm, true), message: 'Match duplicated' });
           });
         });
       }
@@ -1954,7 +2026,7 @@ var adminHandlers = {
         return dbPatch('/matches/' + m.id, patch).then(function () {
           audit('admin.match_edit', a.id, 'match ' + m.matchno + ' edited');
           return dbGet('/matches/' + m.id).then(function (nm) {
-            ok(res, { match: matchPublic(nm), message: 'Match updated' });
+            ok(res, { match: matchPublic(nm, true), message: 'Match updated' });
           });
         });
       });
@@ -2486,7 +2558,13 @@ function createMatch(body, admin) {
   if (!title) { return Promise.reject(new Error('matchtitle is required')); }
   if (!gametype) { return Promise.reject(new Error('gametype is required')); }
   var id = uid('m');
-  var matchno = String(body.matchno || ('KBD' + nowMs().toString().slice(-8) + Math.floor(Math.random() * 90 + 10)));
+  /* matchno MUST be numeric: the User app's Q0 model does getInt("matchno")
+   * (a non-numeric matchno breaks the whole match list), and the join
+   * flow sends it back as an int to get_single_match. The original app's
+   * match numbers were 6-digit (e.g. 167034). If the admin supplies a
+   * numeric matchno, keep it; otherwise generate a 6-digit one. */
+  var givenNo = String(body.matchno || '').trim();
+  var matchno = /^\d+$/.test(givenNo) ? givenNo : String((Date.now() % 900000) + 100000);
   var m = { id: id, matchno: matchno, matchtitle: title, title: title,
     gametype: gametype, game_type: gametype,
     matchtype: String(body.matchtype || body.type || ''),
