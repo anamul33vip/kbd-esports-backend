@@ -37,6 +37,16 @@ function iso() { return new Date().toISOString(); }
 function uid(prefix) {
   return prefix + '_' + nowMs().toString(36) + '_' + crypto.randomBytes(6).toString('hex');
 }
+/* Stable numeric id for a string uid. The User app does getInt("user_id")
+ * on wallet/withdraw data (hard read — a non-numeric string throws and the
+ * screen shows a parse error), so user_id must be an integer in those
+ * responses. Derived deterministically from the uid; the app discards the
+ * value in withdraw and only displays wallet numbers. */
+function numId(s) {
+  var h = 0; s = String(s || '');
+  for (var i = 0; i < s.length; i++) { h = ((h << 5) - h + s.charCodeAt(i)) | 0; }
+  return Math.abs(h);
+}
 function randToken() { return crypto.randomBytes(32).toString('hex'); }
 function safeKey(s) {
   return String(s == null ? '' : s).replace(/[.$#\[\]\/]/g, '_').slice(0, 200);
@@ -171,7 +181,7 @@ function publicUser(u) {
 function walletOf(u) {
   var w = u.wallet || {};
   return {
-    user_id: u.id, username: u.username,
+    user_id: numId(u.id), username: u.username,
     balance: num(w.balance, 0), bonus: num(w.bonus, 0),
     amountwon: num(w.amountwon, 0), kill: num(w.kill, 0),
     paid: num(w.paid, 0), totalplayed: num(w.totalplayed, 0),
@@ -819,17 +829,23 @@ var userHandlers = {
     return leaderboard('monthly', res);
   },
 
-  /* GET/POST /get_wallet_balance.php — Bearer */
+  /* GET/POST /get_wallet_balance.php — Bearer.
+   * The User app does getString("data") then StringEncryptionUtil.decrypt
+   * then new JSONObject: `data` MUST be a JSON STRING (not an object),
+   * and user_id must be numeric (getInt). decrypt() returns a plaintext
+   * JSON string unchanged (it throws on non-Base64 input and the catch
+   * returns the input), so a plain JSON string parses correctly in both
+   * apps (.managed decrypt is a literal no-op). */
   'GET /get_wallet_balance.php': function (req, res) {
     return requireAuth(req, res).then(function (u) {
       if (!u) { return; }
-      ok(res, { data: walletOf(u) });
+      ok(res, { data: JSON.stringify(walletOf(u)) });
     });
   },
   'POST /get_wallet_balance.php': function (req, res) {
     return requireAuth(req, res).then(function (u) {
       if (!u) { return; }
-      ok(res, { data: walletOf(u) });
+      ok(res, { data: JSON.stringify(walletOf(u)) });
     });
   },
 
@@ -994,8 +1010,15 @@ var userHandlers = {
           }, { type: 'withdraw_hold', reference: wid }).then(function () {
             return dbPut('/withdrawals/' + wid, wd).then(function () {
               audit('withdraw.request', u.id, 'withdraw ' + amount + ' via ' + method);
+              /* MyWithdraw$b on success does getString("data") then
+               * decrypt() then parses {user_id:int, txnid, amount:int}.
+               * `data` MUST be a JSON STRING (decrypt returns plaintext
+               * JSON unchanged; .managed decrypt is a no-op). user_id
+               * must be numeric (getInt). Without `data` the app shows
+               * "Parsing Error" even though the withdrawal was created. */
               var result = { message: 'Withdraw request submitted', withdraw_id: wid,
-                id: wid, amount: amount, status: 'pending' };
+                id: wid, amount: amount, status: 'pending',
+                data: JSON.stringify({ user_id: numId(u.id), txnid: wid, amount: amount }) };
               return idemStore(idemKey, result).then(function () { ok(res, result); });
             });
           });
@@ -1046,15 +1069,20 @@ var userHandlers = {
     });
   },
 
-  /* GET /get_notice.php */
+  /* GET /get_notice.php
+   * MainActivity dialog checks has("notice_text") but displays
+   * getString("notice_home"); the home ticker shows notice_text; the
+   * diamond button (x4/v) reads getString("diamond") and opens it. All
+   * three keys are returned; diamond defaults to "". */
   'GET /get_notice.php': function (req, res) {
     return getSettings().then(function (s) {
       return dbList('/notices').then(function (list) {
         var active = list.filter(function (n) { return n.active !== false; });
         var latest = active.length ? active[active.length - 1] : null;
         var text = latest ? (latest.text || latest.notice_text || '') : '';
-        ok(res, { notice_text: text, notice_home: text, notices: active,
-          data: active });
+        var diamond = latest ? (latest.diamond || '') : '';
+        ok(res, { notice_text: text, notice_home: text, diamond: diamond,
+          notices: active, data: active });
       });
     });
   },

@@ -199,3 +199,46 @@ refresh call sites (`/auth_login.php`, `/auth_refresh.php`).
   /leaderboard_history winners so the Winners History tab shows both.
 - No secret (API key, token, password) is in server.js, the Admin APK, or
   any file in this repo. Keys come from Render env vars only.
+
+## Audit reconciliation (2026-12-08) — withdraw + wallet `data` must be a JSON string
+- The User app's MyWithdraw success handler (both apps) does
+  getString("data") -> StringEncryptionUtil.decrypt() -> new JSONObject,
+  then getInt("user_id") (value discarded), getString("txnid") (shown in
+  the toast), getInt("amount") (discarded). Without a `data` key the app
+  shows "Parsing Error" even though the withdrawal was created.
+  get_wallet_balance does the same decrypt+parse and getInt()s user_id,
+  username, balance, amountwon, bonus, kill, paid, totalplayed,
+  transaction, withdrawableamount (referer_id optInt).
+- decrypt() returns a plaintext JSON string UNCHANGED: the v3.0 app's
+  decrypt catches every exception and returns the input, and a JSON
+  string is not valid Base64 so Android's Base64.decode throws; the
+  .managed app's decrypt is a literal no-op (return input). So `data`
+  is returned as a PLAIN JSON STRING — no AES key is needed server-side.
+- user_id MUST be numeric (getInt): the backend's string uids
+  ("u_...") would throw. walletOf now returns user_id as numId(u.id), a
+  stable positive int hash of the uid. get_wallet_balance (GET+POST)
+  returns data as JSON.stringify(walletOf(u)); withdraw success returns
+  data as JSON.stringify({user_id:numId, txnid:wid, amount}).
+- get_notice.php also returns `diamond` (URL string, default "") — the
+  x4/v diamond button reads getString("diamond") and opens it. The
+  MainActivity dialog checks has("notice_text") but displays
+  getString("notice_home"); the home ticker shows notice_text.
+- paymentinstruction.php returns BOTH "data" and "instructions" arrays
+  (identical objects) — AddMoneyPage reads "data", WalletLandingView
+  reads "instructions".
+- KNOWN GAP (not fixed — needs a product decision): get_payment_images
+  slots are filtered by the app (y4/G.j): a slot value is kept ONLY if
+  it starts with <api-base>/banner/pay/ AND matches
+  ^[a-z_]+_\d+_[0-9a-f]{6}\.webp$. Any other URL (e.g. a GitHub raw link
+  or example.com) is dropped silently and the bundled drawable is used.
+  The *_guide slots hold IMAGE URLs, not text. So the Admin's payment
+  banner/guide URL fields only take effect if the image is hosted on
+  the backend itself at /banner/pay/<name>_<digits>_<6hex>.webp — that
+  needs an image-upload/hosting feature (Render disk is ephemeral).
+- KNOWN GAP: AddMoneyPage opens support_number with ACTION_VIEW, so it
+  must be a full URI (e.g. https://wa.me/880...) not a bare phone
+  number. The live support_number is currently a bare number.
+- Withdraw error display: HTTP 200 + {success:false, error} shows a
+  "Withdrawal Failed" dialog; HTTP 4xx + {"error":...} shows a
+  "Dear User" dialog with the message. Daily-limit rejections use 400
+  + error_code, so the message reaches the user.
