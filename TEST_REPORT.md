@@ -425,3 +425,76 @@ key — the User App's signed login/refresh requests will be accepted.
 All coordinator test data (users, admins, matches, deposits, withdrawals,
 transactions, sessions, logs) was deleted from RTDB after the run; only
 `settings` (defaults) remains under `adwatch/cfg/kbd/`.
+
+---
+
+## v1.2 (2026-12-08) — backend image hosting + settings exposure fixes
+Test file: `~/workspace/kbd_admin_app/test_v12_images.js` (local server on
+PORT 3106, test env vars; fixtures generated with PIL: valid 60B webp,
+82B PNG, 4.3MB webp). Result: **66/66 checks passed, 0 failed** (one
+transient counter-read flake on the first run, passed on re-run; the
+counter check now retries).
+
+- Image upload (payment banner slot): 200 + served URL
+  `https://kbd-esports-backend.onrender.com/banner/pay/bkash_send_money_banner_<6digits>_<6hex>.webp`;
+  URL format matches the app's filter exactly.
+- Served bytes: GET the URL returns the EXACT bytes, Content-Type
+  image/webp, Cache-Control public, max-age=86400.
+- Wiring: get_payment_images.php slots hold the URL; the app's filter
+  (prefix + `^[a-z_]+_\d+_[0-9a-f]{6}\.webp$`) ACCEPTS it.
+- Admin list: GET /admin/images.php lists the upload, no base64 payload.
+- Rejections: PNG (non-webp) 400, oversized webp (>500KB) 400, no admin
+  token 401, bad slot (nagad_banner — dead in the app) 400, unknown slot 400.
+- Guide slot: nagad_guide upload lands in payment_instructions; the URL
+  shows in get_payment_images slots AND paymentinstruction top-level.
+- Home banner slot ("banner"): upload + serve verified (exact bytes).
+- Serve errors: missing file (valid pattern) 404, bad filename pattern 400.
+- Delete: 200, GET after delete 404, slot cleared to ''; bad filename 400,
+  missing file 404, no token 401.
+- Rate limit: counter seeded at 19 → 20th upload 200, 21st 429 with a clear
+  "Daily image upload limit" error; counter stays at 20.
+- Notice diamond: create + edit flow through to get_notice.php.
+- Banner B1/B3/B4: edit with action:"edit" keeps menuID = real link (not
+  "edit"); image_url updated on image edit; banner ids are distinct
+  positive ints.
+- App update B2: get_app_update returns stored latest_version 3.0.2 /
+  latest_code 19, update_available true.
+- Per-method deposit limits: bkash_min 500 → bkash 100 rejected
+  AMOUNT_BELOW_MIN (min 500); nagad 100 passes (nagad_min 50); bkash 600
+  passes.
+- paymentinstruction.php: data[0] has all 7 keys.
+- Support: wa.me URI round-trips through get_support.php exactly as stored
+  (support_number + support[0] + whatsapp_link).
+- Leaderboard `me`: with Bearer token returns real me
+  {matches 7, amount_won 120, rank 1, prize 500, gap_to_prize 0}; without
+  token me is still null; alltime likewise.
+- Cleanup verified: test user, all test images, upload counter wiped;
+  original live settings restored.
+
+Regression (same code, clean re-runs after the v1.2 work):
+- `~/workspace/kbd_admin_app/test_v11.js`: **56/56 passed**.
+  NOTE (contract change, reported explicitly): the v1.1 test's step-1
+  settings POST now includes its own `addmoney` block (per-method values
+  = global 50/25000), because per-method limits are enforced in v1.2 and
+  the test's 299-bKash deposit must not depend on live addmoney config.
+  The test's cleanup restore still returns the live addmoney untouched.
+- `~/workspace/kbd_admin_app/test_withdraw_wallet.js`: **15/15 passed**.
+- NOTE (concurrent-test interference, not a regression): the first two
+  v1.1 re-runs during this session failed 8–9 checks while another tester
+  was concurrently replaying the same suite against the same live RTDB
+  (audit log shows foreign deposits e.g. txn V12BKASH02 and interleaved
+  settings restores; deposits the client "failed" on appear as
+  created+approved in the audit log). Clean re-runs after that activity
+  stopped pass 56/56 and 15/15.
+- NOTE (live settings observation, NOT changed by this task): live
+  `settings/addmoney` carried per-method limits
+  (bkash_min 1000 / bkash_max 20000, nagad_min 100 / nagad_max 15000,
+  rocket_min 100 / rocket_max 10000) during this session; by the end of
+  the session it read `{min: 50, max: 25000}` only — a concurrent test's
+  settings restore overwrote it. The main agent should re-apply the
+  intended live per-method limits if they were deliberate. This task's
+  own restores preserved whatever was live at each run's start.
+
+All v1.2 test data (users, images, notices, banners, deposits, upload
+counters) was deleted from RTDB after the runs; only live `settings`
+remains under `adwatch/cfg/kbd/`.

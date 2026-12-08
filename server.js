@@ -31,6 +31,35 @@ var RTDB = 'https://as-anamul-default-rtdb.firebaseio.com/adwatch/cfg/kbd';
 var APP_VERSION = '3.0.1';
 var APP_CODE = 18;
 
+/* Image hosting (v1.2) — the User app keeps a payment banner/guide slot
+ * ONLY when its value starts with <api-base>/banner/pay/ AND the filename
+ * matches ^[a-z_]+_\d+_[0-9a-f]{6}\.webp$. Images are stored as base64 in
+ * RTDB /images/<filename> (Render disk is ephemeral) and served by
+ * GET /banner/pay/:file. Home banners have no such filter, so the same
+ * route serves them too (upload with slot "banner").
+ * PUBLIC_BASE is the public origin of this backend; override with env
+ * KBD_PUBLIC_BASE only if the backend moves to another host. */
+var PUBLIC_BASE = process.env.KBD_PUBLIC_BASE || 'https://kbd-esports-backend.onrender.com';
+var IMAGE_MAX_BYTES = 500 * 1024; /* 500KB max upload */
+var IMAGE_DAILY_LIMIT = 20; /* max uploads per admin per day */
+var PAYMENT_BANNER_SLOTS = ['bkash_send_money_banner', 'bkash_payment_banner'];
+var PAYMENT_GUIDE_SLOTS = ['bkash_send_money_guide', 'bkash_payment_guide', 'nagad_guide', 'rocket_guide'];
+var PAYMENT_IMAGE_SLOTS = PAYMENT_BANNER_SLOTS.concat(PAYMENT_GUIDE_SLOTS);
+var IMAGE_FILE_RE = /^[a-z_]+_\d+_[0-9a-f]{6}\.webp$/;
+/* NOTE: RTDB keys may not contain '.', so a filename's ".webp" is illegal
+ * as a key — every /images/<filename> path goes through safeKey(), which
+ * maps '.' to '_'. The record itself stores the true `filename`. */
+function imageUrl(filename) { return PUBLIC_BASE + '/banner/pay/' + filename; }
+function isWebp(buf) {
+  return !!buf && buf.length >= 12 &&
+    buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP';
+}
+function genImageFilename(slot) {
+  var seq = String(Date.now() % 1000000);
+  while (seq.length < 6) { seq = '0' + seq; }
+  return slot + '_' + seq + '_' + crypto.randomBytes(3).toString('hex') + '.webp';
+}
+
 /* ---------------- utils ---------------- */
 function nowMs() { return Date.now(); }
 function iso() { return new Date().toISOString(); }
@@ -288,9 +317,14 @@ var DEFAULT_SETTINGS = {
     bkash_send_money_guide: 'bKash Send Money: send the amount to the bKash number shown, then submit the 10-character TrxID.',
     bkash_payment_guide: 'bKash Payment: pay to the merchant number shown, then submit the 10-character TrxID.',
     nagad_guide: 'Nagad Send Money: send the amount to the Nagad number shown, then submit the 8-character TrxID.',
-    rocket_guide: 'Rocket Send Money: send the amount to the Rocket number shown, then submit the 10-digit TrxID.' },
+    rocket_guide: 'Rocket Send Money: send the amount to the Rocket number shown, then submit the 10-digit TrxID.',
+    /* v1.2: addmoney/roomid/matchjoin are ACTION_VIEW links opened by
+     * WalletLandingView (see paymentinstruction.php); they MUST be present
+     * ("" = no link) or the app aborts the whole payment-numbers load.
+     * The guide slots above hold IMAGE URLs once an image is uploaded
+     * (the seed text is never rendered by the app); do NOT delete them. */
+    addmoney: '', roomid: '', matchjoin: '' },
   rules: [ { rule_text: 'Respect all players and play fair. Cheating or abusing the system leads to a ban.', rule_category: 'freefire' } ],
-  notices: [],
   developers: [ { name: 'KBD Esports', role: 'Development Team', info: '', link: '' } ],
   referral: { refermessage: 'Join KBD Esports, an eSports Platform. Join Daily Matches & Get Rewards.',
     bonus: 0 }
@@ -820,13 +854,14 @@ var userHandlers = {
     });
   },
 
-  /* GET /get_alltime_leaderboard.php */
+  /* GET /get_alltime_leaderboard.php — v1.2: pass req so a Bearer token
+   * returns the real `me` object (see leaderboard()). */
   'GET /get_alltime_leaderboard.php': function (req, res) {
-    return leaderboard('alltime', res);
+    return leaderboard('alltime', res, req);
   },
   /* GET /get_monthly_leaderboard.php */
   'GET /get_monthly_leaderboard.php': function (req, res) {
-    return leaderboard('monthly', res);
+    return leaderboard('monthly', res, req);
   },
 
   /* GET/POST /get_wallet_balance.php — Bearer.
@@ -1060,7 +1095,10 @@ var userHandlers = {
          * other clients/admin debugging. */
         var img = b.image || b.image_url || '';
         var tap = b.action || b.link || '';
-        return { id: num(b.id, 0), title: b.title || '', imagelink: img,
+        /* v1.2 (B3): banner ids are "ban_..." strings, so num(b.id, 0)
+         * returned 0 for EVERY banner. Use numId() (stable positive int
+         * hash) so each banner has a distinct int id in the app. */
+        return { id: numId(b.id), title: b.title || '', imagelink: img,
           menuID: tap, image: img, image_url: img, banner_image: img,
           link: tap, url: tap, action: tap,
           order: num(b.order, 0), active: b.active !== false };
@@ -1139,15 +1177,20 @@ var userHandlers = {
     });
   },
 
-  /* GET /get_app_update.php */
+  /* GET /get_app_update.php — v1.2: honour the stored latest_version /
+   * latest_code (Admin's Latest fields). Before v1.2 these were ignored
+   * and the app always saw latest == version. */
   'GET /get_app_update.php': function (req, res) {
     return getSettings().then(function (s) {
       var a = s.app_update || {};
-      ok(res, { version: a.version || APP_VERSION, latest_version: a.version || APP_VERSION,
-        version_code: int(a.version_code, APP_CODE), latest_code: int(a.version_code, APP_CODE),
+      var ver = a.version || APP_VERSION;
+      var latestVer = a.latest_version || ver;
+      var latestCode = int(a.latest_code, int(a.version_code, APP_CODE));
+      ok(res, { version: ver, latest_version: latestVer,
+        version_code: int(a.version_code, APP_CODE), latest_code: latestCode,
         changelogs: a.changelogs || '', link: a.link || '', url: a.link || '',
         date: a.date || '', force_update: !!a.force_update,
-        update_available: String(a.version || APP_VERSION) !== APP_VERSION });
+        update_available: String(latestVer) !== APP_VERSION });
     });
   },
 
@@ -1216,22 +1259,32 @@ function depositBonusFor(amount, cfg) {
   return best;
 }
 
-/* deposit shared by addmoneyauto_v3 + notify_deposit */
-function depositRequest(req, res, u, body) {
+  /* deposit shared by addmoneyauto_v3 + notify_deposit.
+   * v1.2: per-method limits are REAL. When addmoney.<method>_min/_max are
+   * > 0 they are enforced for that method; otherwise the global min/max
+   * apply. Seed defaults equal the global ones, so behaviour is unchanged
+   * until an admin changes them. */
+  function depositRequest(req, res, u, body) {
   var amount = num(body.amount, 0);
   var method = normMethod(body.method || body.input_method || body.payment_method || body.am_type);
   var txnid = String(body.txnid || body.trxid || body.transaction_id || body.trx_id || '').trim();
   var idemKey = req.headers['idempotency-key'] || body.idempotency_key || '';
   return getSettings().then(function (s) {
     var lim = s.addmoney || { min: 50, max: 25000 };
-    if (!amount || amount <= 0) { return errJson(res, 400, 'Enter a valid amount'); }
-    if (amount < num(lim.min, 50)) {
-      return errJson(res, 400, 'Amount is below the minimum limit',
-        { error_code: 'AMOUNT_BELOW_MIN', min: lim.min, max: lim.max });
+    var minLim = num(lim.min, 50), maxLim = num(lim.max, 25000);
+    if (['bkash', 'nagad', 'rocket'].indexOf(method) >= 0) {
+      var mMin = num(lim[method + '_min'], 0), mMax = num(lim[method + '_max'], 0);
+      if (mMin > 0) { minLim = mMin; }
+      if (mMax > 0) { maxLim = mMax; }
     }
-    if (amount > num(lim.max, 25000)) {
+    if (!amount || amount <= 0) { return errJson(res, 400, 'Enter a valid amount'); }
+    if (amount < minLim) {
+      return errJson(res, 400, 'Amount is below the minimum limit',
+        { error_code: 'AMOUNT_BELOW_MIN', min: minLim, max: maxLim });
+    }
+    if (amount > maxLim) {
       return errJson(res, 400, 'Amount is above the maximum limit',
-        { error_code: 'AMOUNT_ABOVE_MAX', min: lim.min, max: lim.max });
+        { error_code: 'AMOUNT_ABOVE_MAX', min: minLim, max: maxLim });
     }
     if (['bkash', 'nagad', 'rocket'].indexOf(method) < 0) {
       return errJson(res, 400, 'Payment method is disabled or invalid',
@@ -1364,7 +1417,7 @@ function maybeResetMonthly() {
   });
 }
 
-function leaderboard(kind, res) {
+function leaderboard(kind, res, req) {
   var run = kind === 'monthly' ? maybeResetMonthly().then(function () { return topRows(kind, 20); })
     : topRows(kind, 20);
   return run.then(function (rows) {
@@ -1373,13 +1426,45 @@ function leaderboard(kind, res) {
       var prizes = (lb.prizes || []).map(function (p, i) {
         return { rank: i + 1, prize: num(p, 0) };
       });
-      /* The User app's TopPlayers parser (y4/u.c) reads:
-       *   "prizes" [{rank, prize}] — server-driven prize table (the video's
-       *   500/400/300/... list), "top" [player rows], "me" (the caller's
-       *   own rank, null when the public endpoint is used without auth). */
-      ok(res, { success: true, topusers: rows, leaderboard: rows, top: rows,
-        prizes: prizes, total_prize: num(lb.total_prize, 0), me: null,
-        month: currentMonthStr() });
+      /* v1.2: when the caller presents a valid Bearer token, return the
+       * real `me` object (the app's TopPlayers parser reads optInt
+       * matches/amount_won/rank/prize/gap_to_prize from it; null/missing
+       * builds a zeroed default, which the app handles fine). Without
+       * auth, me stays null exactly as before. */
+      var meP = Promise.resolve(null);
+      if (req) {
+        meP = authUser(req).then(function (u) {
+          if (!u) { return null; }
+          return dbList('/users').then(function (users) {
+            var scored = users.filter(function (x) { return x.status !== 'banned'; })
+              .map(function (x) {
+                var w = x.wallet || {};
+                return { id: x.id, username: x.username,
+                  score: kind === 'monthly' ? num(w.monthly_won, 0) : num(w.amountwon, 0),
+                  matches: num(w.totalplayed, 0) };
+              })
+              .sort(function (a, b) { return b.score - a.score; });
+            var idx = -1;
+            scored.forEach(function (r, i) { if (r.id === u.id) { idx = i; } });
+            if (idx < 0) { return null; }
+            var rank = idx + 1;
+            var prize = num(prizes[rank - 1] && prizes[rank - 1].prize, 0);
+            var gap = 0;
+            if (idx > 0) { gap = Math.max(0, scored[idx - 1].score - scored[idx].score); }
+            return { matches: scored[idx].matches, amount_won: scored[idx].score,
+              rank: rank, prize: prize, gap_to_prize: gap };
+          });
+        }).catch(function () { return null; });
+      }
+      return meP.then(function (me) {
+        /* days_left: whole days remaining in the current month (the app
+         * optInt()s it; rewards_enabled defaults true in the app). */
+        var now = new Date();
+        var daysLeft = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate() - now.getDate();
+        ok(res, { success: true, topusers: rows, leaderboard: rows, top: rows,
+          prizes: prizes, total_prize: num(lb.total_prize, 0), me: me,
+          month: currentMonthStr(), days_left: daysLeft, rewards_enabled: true });
+      });
     });
   });
 }
@@ -1879,13 +1964,19 @@ var adminHandlers = {
       });
     });
   },
+  /* POST /admin/banners.php (create) — v1.2 (B1): a caller-supplied
+   * action of "edit" must never be stored as the tap URL; action is
+   * always the link (or "") at create time. */
   'POST /admin/banners.php': function (req, res, body) {
     return requireAdmin(req, res, 'banners').then(function (a) {
       if (!a) { return; }
       var id = uid('ban');
+      var link = String(body.link || '');
+      var act = String(body.action || '');
+      if (act === 'edit' || !act) { act = link; }
       var b = { id: id, title: String(body.title || ''), image: String(body.image || body.image_url || ''),
         image_url: String(body.image || body.image_url || ''),
-        link: String(body.link || ''), action: String(body.action || body.link || ''),
+        link: link, action: act,
         order: int(body.order, 0),
         active: body.active !== false, created_at: iso() };
       return dbPut('/banners/' + id, b).then(function () {
@@ -1916,9 +2007,24 @@ var adminHandlers = {
       return dbGet('/banners/' + safeKey(id)).then(function (b) {
         if (!b) { return errJson(res, 404, 'Banner not found'); }
         var patch = {};
-        ['title', 'image', 'image_url', 'link', 'action', 'order', 'active'].forEach(function (f) {
+        /* v1.2 (B1): the Admin edit dialog sends action:"edit" as its edit
+         * discriminator — NEVER store that as the banner's tap URL. An
+         * incoming action of "edit" is dropped; a real link is stored in
+         * both `link` and `action` (get_banners prefers action). */
+        ['title', 'image', 'image_url', 'link', 'order', 'active'].forEach(function (f) {
           if (body[f] !== undefined) { patch[f] = body[f]; }
         });
+        if (body.action !== undefined && body.action !== 'edit') {
+          patch.action = body.action;
+        }
+        if (patch.link !== undefined && (body.action === undefined || body.action === 'edit')) {
+          patch.action = patch.link;
+        }
+        /* v1.2 (B4): editing `image` also updates the duplicate `image_url`
+         * so the record never goes stale. */
+        if (patch.image !== undefined && patch.image_url === undefined) {
+          patch.image_url = patch.image;
+        }
         return dbPatch('/banners/' + id, patch).then(function () {
           ok(res, { message: 'Banner updated' });
         });
@@ -1941,7 +2047,11 @@ var adminHandlers = {
       var id = uid('not');
       var n = { id: id, text: String(body.text || body.notice_text || ''),
         notice_text: String(body.text || body.notice_text || ''),
-        title: String(body.title || ''), active: body.active !== false, created_at: iso() };
+        title: String(body.title || ''),
+        /* v1.2: diamond = URL opened by the notice dialog's diamond button
+         * (get_notice.php returns it; default ''). */
+        diamond: String(body.diamond || ''),
+        active: body.active !== false, created_at: iso() };
       if (!n.text) { return errJson(res, 400, 'text is required'); }
       return dbPut('/notices/' + id, n).then(function () {
         audit('admin.notice_create', a.id, 'notice ' + id);
@@ -1971,7 +2081,7 @@ var adminHandlers = {
       return dbGet('/notices/' + safeKey(id)).then(function (n) {
         if (!n) { return errJson(res, 404, 'Notice not found'); }
         var patch = {};
-        ['text', 'notice_text', 'title', 'active'].forEach(function (f) {
+        ['text', 'notice_text', 'title', 'diamond', 'active'].forEach(function (f) {
           if (body[f] !== undefined) { patch[f] = body[f]; }
         });
         if (patch.text && !patch.notice_text) { patch.notice_text = patch.text; }
@@ -2086,6 +2196,131 @@ var adminHandlers = {
       return dbPatch('/settings', patch).then(function () {
         audit('admin.settings', a.id, 'settings updated: ' + Object.keys(patch).join(','));
         ok(res, { message: 'Settings saved' });
+      });
+    });
+  },
+
+  /* ---------- IMAGE HOSTING (v1.2) ---------- */
+  /* POST /admin/images.php {slot, base64, content_type}
+   * slot: one of the 6 working payment slots, or "banner" (home banner).
+   * The filename is generated server-side so it always passes the app's
+   * filter (<slot>_<6-digit-seq>_<6-hex>.webp). Only real WebP <= 500KB
+   * is accepted (RIFF/WEBP magic bytes). Rate limit: 20 uploads/day/admin.
+   * A payment-slot upload ALSO writes the served URL into settings
+   * (payment_images for banner slots, payment_instructions for guide
+   * slots — guides hold image URLs, not text, in the app's reading). */
+  'POST /admin/images.php': function (req, res, body) {
+    return requireAdmin(req, res, 'settings').then(function (a) {
+      if (!a) { return; }
+      var slot = String(body.slot || '').trim();
+      if (PAYMENT_IMAGE_SLOTS.indexOf(slot) < 0 && slot !== 'banner') {
+        return errJson(res, 400, 'Invalid slot. Must be one of: ' +
+          PAYMENT_IMAGE_SLOTS.join(', ') + ' or "banner"');
+      }
+      var b64 = String(body.base64 || '');
+      if (!b64) { return errJson(res, 400, 'base64 image data is required'); }
+      var buf;
+      try { buf = Buffer.from(b64, 'base64'); } catch (e) {
+        return errJson(res, 400, 'base64 is not valid');
+      }
+      if (!buf.length || !isWebp(buf)) {
+        return errJson(res, 400, 'Image must be a valid WebP file (RIFF/WEBP magic bytes)');
+      }
+      if (buf.length > IMAGE_MAX_BYTES) {
+        return errJson(res, 400, 'Image is too large: ' + buf.length +
+          ' bytes (max ' + IMAGE_MAX_BYTES + ' bytes / 500KB)');
+      }
+      var today = iso().slice(0, 10);
+      var counterPath = '/image_uploads/' + safeKey(a.id) + '/' + today;
+      return dbGet(counterPath).then(function (rec) {
+        var count = rec && rec.count ? int(rec.count, 0) : 0;
+        if (count >= IMAGE_DAILY_LIMIT) {
+          return errJson(res, 429, 'Daily image upload limit reached (' +
+            IMAGE_DAILY_LIMIT + ' per day). Try again tomorrow.');
+        }
+        var tryName = function () {
+          var name = genImageFilename(slot);
+          return dbGet('/images/' + safeKey(name)).then(function (ex) {
+            if (ex) { return tryName(); }
+            return name;
+          });
+        };
+        return tryName().then(function (filename) {
+          var url = imageUrl(filename);
+          var record = { filename: filename, slot: slot, content_type: 'image/webp',
+            size: buf.length, created_at: iso(), created_by: a.id, data: b64 };
+          return dbPut('/images/' + safeKey(filename), record).then(function () {
+            return dbPut(counterPath, { count: count + 1, updated_at: iso() });
+          }).then(function () {
+            if (PAYMENT_BANNER_SLOTS.indexOf(slot) >= 0) {
+              var o1 = {}; o1[slot] = url;
+              return dbPatch('/settings/payment_images', o1);
+            }
+            if (PAYMENT_GUIDE_SLOTS.indexOf(slot) >= 0) {
+              var o2 = {}; o2[slot] = url;
+              return dbPatch('/settings/payment_instructions', o2);
+            }
+            return null; /* "banner" slot: no settings wiring (home
+              banners are separate /banners records pointing at the URL) */
+          }).then(function () {
+            audit('admin.image_upload', a.id, 'image ' + filename + ' slot=' + slot);
+            ok(res, { url: url, filename: filename, slot: slot });
+          });
+        });
+      });
+    });
+  },
+  /* GET /admin/images.php — list stored images, newest first (no base64 payload). */
+  'GET /admin/images.php': function (req, res) {
+    return requireAdmin(req, res, 'settings').then(function (a) {
+      if (!a) { return; }
+      return dbList('/images').then(function (list) {
+        var out = list.map(function (im) {
+          var fn = im.filename || im.id;
+          return { filename: fn, slot: im.slot || '', size: num(im.size, 0),
+            created_at: im.created_at || '', created_by: im.created_by || '',
+            url: imageUrl(fn) };
+        });
+        out.sort(function (x, y) {
+          return String(y.created_at || '').localeCompare(String(x.created_at || ''));
+        });
+        ok(res, { images: out, total: out.length });
+      });
+    });
+  },
+  /* DELETE /admin/images.php?file=<filename> — delete the RTDB entry and
+   * clear the settings slot if it currently points at this file's URL. */
+  'DELETE /admin/images.php': function (req, res, body, raw, query) {
+    return requireAdmin(req, res, 'settings').then(function (a) {
+      if (!a) { return; }
+      var file = String((query && query.file) || body.file || '');
+      if (!IMAGE_FILE_RE.test(file)) {
+        return errJson(res, 400, 'Invalid filename. Expected <slot>_<digits>_<6hex>.webp');
+      }
+      return dbGet('/images/' + safeKey(file)).then(function (rec) {
+        if (!rec) { return errJson(res, 404, 'Image not found'); }
+        var url = imageUrl(file);
+        return dbDelete('/images/' + safeKey(file)).then(function () {
+          var slot = rec.slot || '';
+          var clear = Promise.resolve();
+          if (PAYMENT_BANNER_SLOTS.indexOf(slot) >= 0) {
+            clear = getSettings().then(function (s) {
+              if ((s.payment_images || {})[slot] === url) {
+                var o = {}; o[slot] = ''; return dbPatch('/settings/payment_images', o);
+              }
+            });
+          } else if (PAYMENT_GUIDE_SLOTS.indexOf(slot) >= 0) {
+            clear = getSettings().then(function (s) {
+              if ((s.payment_instructions || {})[slot] === url) {
+                var o = {}; o[slot] = ''; return dbPatch('/settings/payment_instructions', o);
+              }
+            });
+          }
+          return clear.then(function () {
+            audit('admin.image_delete', a.id, 'image ' + file + ' deleted');
+            ok(res, { message: 'Image deleted', filename: file });
+          });
+        });
       });
     });
   },
@@ -2279,6 +2514,32 @@ var server = http.createServer(function (req, res) {
   }
   if (pathname === '/health' && method === 'GET') {
     return ok(res, { status: 'ok', time: iso() });
+  }
+
+  /* GET /banner/pay/:file — public image serving (v1.2). No auth, no
+   * API-Key, no maintenance gate: static bytes stored as base64 in RTDB
+   * /images/<file>. Filename must match the app's filter pattern, else 400;
+   * missing file is a 404 JSON. Serves Content-Type: image/webp with a
+   * 1-day public cache header. */
+  if (method === 'GET') {
+    var payMatch = pathname.match(/^\/banner\/pay\/([^\/]+)$/);
+    if (payMatch) {
+      var payFile = '';
+      try { payFile = decodeURIComponent(payMatch[1]); } catch (e) { payFile = payMatch[1]; }
+      if (!IMAGE_FILE_RE.test(payFile)) {
+        return errJson(res, 400, 'Invalid image filename');
+      }
+      return dbGet('/images/' + safeKey(payFile)).then(function (rec) {
+        if (!rec || !rec.data) { return errJson(res, 404, 'Image not found'); }
+        var buf = Buffer.from(String(rec.data), 'base64');
+        res.writeHead(200, { 'Content-Type': 'image/webp',
+          'Cache-Control': 'public, max-age=86400', 'Content-Length': buf.length });
+        res.end(buf);
+      }).catch(function (e) {
+        console.error('[error] GET /banner/pay/' + payFile, e && e.message);
+        if (!res.headersSent) { errJson(res, 500, 'Internal server error'); }
+      });
+    }
   }
 
   var found = findHandler(method, pathname);

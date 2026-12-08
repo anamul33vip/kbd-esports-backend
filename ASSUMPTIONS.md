@@ -123,6 +123,47 @@ refresh call sites (`/auth_login.php`, `/auth_refresh.php`).
 23. **`monthly_won` reset**: accumulated on prize payout; no automatic
     month-start reset exists yet (see #6).
 
+## v1.2 (2026-12-08) — backend image hosting + settings exposure fixes
+- Image hosting: POST/GET/DELETE /admin/images.php (admin, perm `settings`)
+  + public GET /banner/pay/:file. Upload body {slot, base64, content_type};
+  slot must be one of the 6 working payment slots
+  (bkash_send_money_banner, bkash_payment_banner, bkash_send_money_guide,
+  bkash_payment_guide, nagad_guide, rocket_guide) or "banner" (home
+  banners). Only real WebP (RIFF/WEBP magic) <= 500KB is accepted.
+  Filename is generated server-side:
+  <slot>_<6-digit-seq(Date.now()%1000000)>_<6-hex>.webp, regenerated on
+  collision. Served URL: https://kbd-esports-backend.onrender.com/banner/pay/<filename>
+  (PUBLIC_BASE constant, KBD_PUBLIC_BASE env override). A payment-slot
+  upload ALSO writes the URL into settings (payment_images for banner
+  slots, payment_instructions for guide slots — guides hold image URLs,
+  not text). Delete clears the slot if it points at the file's URL.
+  Rate limit: 20 uploads/day/admin (counter /image_uploads/<admin>/<date>).
+  GOTCHA: RTDB keys may not contain '.', so /images/<filename> paths use
+  safeKey() ('.' -> '_'); the record stores the true filename.
+  GET /banner/pay/:file serves exact bytes, Content-Type image/webp,
+  Cache-Control public, max-age=86400; 404 JSON when missing, 400 on a bad
+  filename pattern. All verified by test_v12_images.js (66/66).
+- Settings seed: payment_instructions now has addmoney/roomid/matchjoin
+  (default '' each — all 7 keys required by paymentinstruction.php);
+  the dead `notices: []` seed key was removed (live store is /notices).
+- Notice `diamond` (URL string) is accepted on create + edit whitelist;
+  get_notice.php already returned it.
+- Per-method deposit limits are REAL: depositRequest enforces
+  addmoney.<method>_min/_max when > 0, else global min/max. Seed values
+  equal the globals, so behaviour is unchanged until an admin changes them.
+- get_app_update.php now honours stored latest_version/latest_code and
+  update_available compares against latest_version (B2).
+- Banner edit (B1): an incoming action of "edit" is never stored as the
+  tap URL (dropped; action = link). (B4): editing `image` also updates
+  `image_url`. (B3): get_banners.php returns a stable positive int id
+  (numId hash of the string id) instead of 0 for every banner.
+- Leaderboard `me`: with a valid Bearer token, get_monthly/alltime_leaderboard
+  return the real me {matches, amount_won, rank, prize, gap_to_prize};
+  without auth me stays null. Also returns days_left + rewards_enabled.
+- get_support.php returns support_number + whatsapp_link exactly as stored
+  (verified: a wa.me URI round-trips). No code change needed there; the
+  value flip to wa.me is a live settings change.
+
 ## Fix 2026-12-08 — form-encoded registration (live bug, user-reported)
 - The real app sends POST /register.php as `application/x-www-form-urlencoded`
   (Volley getParams: username, password, email, phone, deviceid,
