@@ -924,9 +924,15 @@ var userHandlers = {
    * freefire. */
   'GET /get_total_match_count.php': function (req, res) {
     return dbList('/matches').then(function (all) {
-      var live = all.filter(function (m) { return m.status === 'live'; }).length;
+      /* Deleted matches (status 'deleted') must NOT be counted: the match
+       * list (getMatchesList) excludes them, so counting them here made
+       * the home show "N matches found" for matches that do not exist
+       * (4 deleted test matches showed as "BR MATCH 4 matches found"
+       * on device 2026-12-08 while the list was empty). */
+      var live = all.filter(function (m) { return m.status !== 'deleted'; });
+      var liveCount = live.filter(function (m) { return m.status === 'live'; }).length;
       function count(gt) {
-        return all.filter(function (m) {
+        return live.filter(function (m) {
           return String(m.gametype || '').toLowerCase().replace(/\s+/g, '') === gt;
         }).length;
       }
@@ -934,7 +940,7 @@ var userHandlers = {
         matches: { freefire: count('freefire'), freefirecs: count('freefirecs'),
           pubg: count('pubg'), pubgtdm: count('pubgtdm'),
           efootball: count('efootball'), tournament: count('tournament') },
-        total_match_count: all.length, total: all.length, live: live });
+        total_match_count: live.length, total: live.length, live: liveCount });
     });
   },
 
