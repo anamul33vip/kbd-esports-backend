@@ -209,7 +209,14 @@ function smtpSendMail(from, to, data) {
         err.connectFailed = !!isConnect;
         settle(reject, err);
       }
-      var timer = setTimeout(function () { fail('smtp timeout', stage === 'connect'); }, 15000);
+      /* Whole-attempt budget: 30s (raised from 15s on 2026-12-08 — a 15s
+       * budget is too tight for a slow egress path to Gmail; each tryOnce
+       * (587 STARTTLS and 465 SMTPS fallback) gets its own 30s timer. On
+       * fire it fails with 'smtp timeout'; a connect-stage timeout still
+       * triggers the 465 fallback via err.connectFailed. Note this timer
+       * is NOT the source of a socket-level ETIMEDOUT (that comes from
+       * the socket 'error' handler below) — it only caps a hung send. */
+      var timer = setTimeout(function () { fail('smtp timeout', stage === 'connect'); }, 30000);
       function onLine(line) {
         replyLines.push(line);
         var m = /^(\d{3})([ -])/.exec(line);
