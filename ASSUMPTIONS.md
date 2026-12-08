@@ -70,12 +70,15 @@ refresh call sites (`/auth_login.php`, `/auth_refresh.php`).
    automatic verification, but no merchant API exists in the APK and the
    original server-side mechanism is unknown. Deposits stay `pending` until
    an admin approves. This is a deliberate, documented deviation.
-5. **Password reset has no email sender.** No SMTP/email provider is
-   configured. The OTP is generated and stored server-side; it is returned in
-   the response ONLY when `KBD_DEV_OTP=1`. In production an email provider
-   (or an admin-issued reset) is still needed — see README. The multi-step
-   shape (`action: send_otp | verify_otp | reset_password`) is assumed; the
-   server also infers the step from the fields present.
+5. **Password reset sends the OTP by Gmail SMTP.** The OTP is generated
+   and stored server-side and emailed via smtp.gmail.com:587 (STARTTLS,
+   AUTH LOGIN) from the user's own Gmail with a Gmail App Password
+   (`GMAIL_USER` + `GMAIL_APP_PASSWORD`, Render env only). It is returned in
+   the response ONLY when `KBD_DEV_OTP=1`. The multi-step shape
+   (`action: send_otp | verify_otp | reset_password`) is assumed; the
+   server also infers the step from the fields present. (Mailjet was the
+   sender 2026-12-08 16:20–18:28, then abandoned — see the dated section
+   at the end of this file; Brevo before it.)
 6. **Leaderboard scoring**: all-time ranks by `wallet.amountwon`, monthly by
    `wallet.monthly_won`, which is accumulated on every prize payout. Note:
    `monthly_won` is never reset — a monthly reset job (or an admin action)
@@ -492,3 +495,60 @@ made a blank dialog with only an Okay button.
   out before the delete landed and the row was briefly still readable.
   The handler now awaits the delete before answering 502, so the drop is
   guaranteed on every failure path. Response body/status unchanged.
+
+## 2026-12-08 18:28 — Forgot-password OTP email: Mailjet ABANDONED, Gmail SMTP wired in (send_otp)
+
+- WHY THE SWITCH: Mailjet (commit 3db228a8, deployed live 16:31) never
+  delivered a real OTP — the first real test at 16:33 returned 502
+  `EMAIL_SEND_FAILED`, and a direct Mailjet API call returned HTTP 401
+  ErrorCode `mj-0001`: "Your account has been temporarily blocked." The
+  Mailjet dashboard showed "sending activity is currently suspended".
+  Support ticket #4372882 was opened; support asked about monthly volume
+  and then about a custom domain for SPF/DKIM (the account has none —
+  only a free Gmail sender). As of 18:28 support had not unblocked it.
+  Mailjet stays a backup path only if support lifts the suspension.
+- GMAIL SMTP IS THE LIVE PATH NOW: the user generated a Gmail App Password
+  on his own phone for his Gmail account (the SMTP sender). No App Password
+  value is recorded anywhere — it must be set as a Render env var only.
+- FIX: `sendOtpEmail` now sends via Gmail SMTP, zero new deps (Node
+  built-ins `net` + `tls` + `crypto` only): smtp.gmail.com:587, STARTTLS,
+  AUTH LOGIN (Base64 username/password), MIME multipart/alternative with
+  Base64 text/plain + text/html parts so the Bengali subject/body survive
+  7-bit SMTP. Same Bengali subject 'KBD Esports — পাসওয়ার্ড রিসেট
+  কোড', body with the 6-digit code + 10-minute expiry. OTP generation,
+  storage, expiry, verify_otp and reset_password are unchanged.
+- HONEST FAILURE (unchanged): provider failure -> 502 `EMAIL_SEND_FAILED`;
+  no GMAIL_USER OR GMAIL_APP_PASSWORD set -> 502 `EMAIL_NOT_CONFIGURED`;
+  stored OTP row dropped on failure (delete awaited before answering);
+  OTP never in the response in production (KBD_DEV_OTP=1 behaviour
+  unchanged, testing only).
+- ENV (Render): `GMAIL_USER` + `GMAIL_APP_PASSWORD` (both required; App
+  Password is made at Google Account > Security > 2-Step Verification >
+  App passwords — it is NOT the account password, never commit it),
+  `GMAIL_SENDER_EMAIL` (default GMAIL_USER), `GMAIL_SENDER_NAME`
+  (default 'KBD Esports'), `GMAIL_SMTP_HOST` / `GMAIL_SMTP_PORT`
+  (tests only), `GMAIL_SMTP_NO_TLS` / `GMAIL_SMTP_TLS_INSECURE`
+  (tests only, never production). Old `MAILJET_*` vars are no longer
+  read by server.js. The old Mailjet env vars should be removed from
+  Render (or left unset — they are ignored).
+- STILL NEEDED BEFORE IT WORKS LIVE: set GMAIL_USER + GMAIL_APP_PASSWORD
+  in Render, deploy this commit, then send one real OTP to a test account
+  and confirm it arrives in the inbox before telling users it works.
+  Until the vars are set, live `send_otp` answers 502
+  `EMAIL_NOT_CONFIGURED`.
+- TESTED 2026-12-08 (local server on port 3100, stub SMTP with real
+  STARTTLS on 127.0.0.1:4003, live RTDB, test users gm_test_user /
+  gm_fail_user): 34/34 checks passed — register -> send_otp (stub
+  captured exactly one message, correct RCPT TO/subject/6-digit code
+  matching the stored OTP, sender the test Gmail, AUTH LOGIN credentials
+  correct, STARTTLS actually negotiated, session spoke
+  EHLO/AUTH/MAIL/RCPT/DATA/QUIT) -> verify_otp -> reset_password
+  -> login with new password OK / old password 401; provider failure
+  (550 on RCPT TO) -> 502 EMAIL_SEND_FAILED with no OTP leak and OTP row
+  dropped; no credentials -> 502 EMAIL_NOT_CONFIGURED; unknown email
+  still 404. All test rows wiped afterwards — verified clean (including
+  two orphan Mailjet-test email-index rows the earlier harness had left
+  behind, removed as orphans pointing at deleted users). Real
+  delivery to a live inbox is NOT yet verified — after the env vars +
+  deploy, send one real OTP and confirm it arrives before telling users
+  it works.

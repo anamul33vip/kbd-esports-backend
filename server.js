@@ -3,7 +3,7 @@
  * Storage: Firebase Realtime Database REST (as-anamul project), subtree
  * adwatch/cfg/kbd/. No secret is stored in code or in RTDB.
  * Env vars: KBD_API_KEY, KBD_API_KEY_2 (second app key), MASTER_ADMIN_USER, MASTER_ADMIN_PASS, PORT.
- * Email (password-reset OTP): MAILJET_API_KEY, MAILJET_SECRET_KEY, MAILJET_SENDER_EMAIL, MAILJET_SENDER_NAME, MAILJET_API_URL.
+ * Email (password-reset OTP): GMAIL_USER, GMAIL_APP_PASSWORD, GMAIL_SENDER_EMAIL, GMAIL_SENDER_NAME, GMAIL_SMTP_HOST, GMAIL_SMTP_PORT.
  *
  * HMAC (verified from smali LoginPage.D0 / y4/Q.h):
  *   signature = Base64(HMAC-SHA256(apiKey, endpointPath + timestampMillis + rawJsonBody))
@@ -56,37 +56,53 @@ var MASTER_USER = process.env.MASTER_ADMIN_USER || '';
 var MASTER_PASS = process.env.MASTER_ADMIN_PASS || '';
 var DEV_OTP = process.env.KBD_DEV_OTP === '1'; // include reset OTP in response (testing only)
 
-/* Email (password-reset OTP) — Mailjet Send API v3.1, zero new deps
- * (plain fetch, same as the RTDB calls). Env:
- *   MAILJET_API_KEY + MAILJET_SECRET_KEY — both required to send. HTTP
- *     Basic Auth with the API Key as username and the Secret Key as
- *     password. Never commit them; Render env only.
- *   MAILJET_SENDER_EMAIL — a sender address verified in Mailjet (Account >
- *     Sender addresses); default rifat1231234567809368@gmail.com.
- *   MAILJET_SENDER_NAME — default 'KBD Esports'.
- *   MAILJET_API_URL — override for tests only; default the Mailjet v3.1
- *     send endpoint.
- * Why Mailjet: free tier 6,000 emails/month (200/day), no card, no domain
- * needed — only the sender email must be verified. Brevo was ABANDONED
- * 2026-12-08: its verification email never arrived at the Rifat Gmail
- * (two sends, inbox + spam checked). SendGrid/Twilio was also abandoned
- * (mandatory phone 2FA: SMS/voice delivery failed to both of the user's
- * numbers). Resend was rejected: without a verified domain it only
- * delivers to its own account email. Gmail SMTP needs a Gmail App Password
- * the user has never sent; see ASSUMPTIONS.md.
- * If MAILJET_API_KEY or MAILJET_SECRET_KEY is unset, send_otp answers 502
+/* Email (password-reset OTP) — Gmail SMTP (smtp.gmail.com:587, STARTTLS),
+ * zero new deps (net + tls + crypto, all built-ins). Env:
+ *   GMAIL_USER — the Gmail address that sends (also the SMTP login).
+ *   GMAIL_APP_PASSWORD — a Gmail App Password (Google Account > Security >
+ *     2-Step Verification > App passwords). NOT the account password.
+ *     Render env only; never commit it, never log it, never put it in
+ *     an error message.
+ *   GMAIL_SENDER_EMAIL — From address; default GMAIL_USER. (Must be the
+ *     Gmail account itself or an address it is allowed to send as.)
+ *   GMAIL_SENDER_NAME — default 'KBD Esports'.
+ *   GMAIL_SMTP_HOST / GMAIL_SMTP_PORT — overrides for tests only;
+ *     defaults smtp.gmail.com / 587.
+ *   GMAIL_SMTP_NO_TLS — tests only: '1' skips STARTTLS and talks plain
+ *     SMTP to the stub. NEVER set in production.
+ *   GMAIL_SMTP_TLS_INSECURE — tests only: '1' accepts the stub's
+ *     self-signed cert (rejectUnauthorized: false). NEVER set in
+ *     production.
+ * Why Gmail SMTP: Mailjet was ABANDONED 2026-12-08 — its sending was
+ * SUSPENDED on the new account (API error mj-0001, "Your account has
+ * been temporarily blocked") and support had not unblocked it; the live
+ * send_otp test then failed with 502 EMAIL_SEND_FAILED. Brevo was
+ * abandoned earlier (its verification email never arrived). Gmail SMTP
+ * needs only a Gmail App Password, no provider approval.
+ * If GMAIL_USER or GMAIL_APP_PASSWORD is unset, send_otp answers 502
  * EMAIL_NOT_CONFIGURED instead of pretending the email was sent. */
-var MAILJET_API_KEY = process.env.MAILJET_API_KEY || '';
-var MAILJET_SECRET_KEY = process.env.MAILJET_SECRET_KEY || '';
-var MAILJET_SENDER_EMAIL = process.env.MAILJET_SENDER_EMAIL || 'rifat1231234567809368@gmail.com';
-var MAILJET_SENDER_NAME = process.env.MAILJET_SENDER_NAME || 'KBD Esports';
-var MAILJET_API_URL = process.env.MAILJET_API_URL || 'https://api.mailjet.com/v3.1/send';
-function sendOtpEmail(to, otp) {
-  if (!MAILJET_API_KEY || !MAILJET_SECRET_KEY) {
-    var e0 = new Error('email provider not configured');
-    e0.code = 'EMAIL_NOT_CONFIGURED';
-    return Promise.reject(e0);
-  }
+var net = require('net');
+var tls = require('tls');
+var GMAIL_USER = process.env.GMAIL_USER || '';
+var GMAIL_APP_PASSWORD = process.env.GMAIL_APP_PASSWORD || '';
+var GMAIL_SENDER_EMAIL = process.env.GMAIL_SENDER_EMAIL || GMAIL_USER;
+var GMAIL_SENDER_NAME = process.env.GMAIL_SENDER_NAME || 'KBD Esports';
+var GMAIL_SMTP_HOST = process.env.GMAIL_SMTP_HOST || 'smtp.gmail.com';
+var GMAIL_SMTP_PORT = parseInt(process.env.GMAIL_SMTP_PORT || '587', 10);
+var GMAIL_SMTP_NO_TLS = process.env.GMAIL_SMTP_NO_TLS === '1';
+var GMAIL_SMTP_TLS_INSECURE = process.env.GMAIL_SMTP_TLS_INSECURE === '1';
+
+function b64utf8(s) { return Buffer.from(s, 'utf8').toString('base64'); }
+function b64wrap(s) {
+  var b = b64utf8(s);
+  var out = [];
+  for (var i = 0; i < b.length; i += 76) { out.push(b.slice(i, i + 76)); }
+  return out.join('\r\n');
+}
+/* Build the OTP message (multipart/alternative, base64 bodies so the
+ * Bengali subject/body survive 7-bit SMTP untouched). Same subject and
+ * wording as the Mailjet version. */
+function buildOtpMessage(to, otp) {
   var subject = 'KBD Esports — পাসওয়ার্ড রিসেট কোড';
   var text = 'আপনার KBD Esports পাসওয়ার্ড রিসেট কোড: ' + otp + '\n\n' +
     'এই কোডটি ১০ মিনিটের জন্য বৈধ। কোডটি কাউকে দেবেন না।\n' +
@@ -97,37 +113,159 @@ function sendOtpEmail(to, otp) {
     '<p style="font-size:32px;font-weight:bold;letter-spacing:6px">' + otp + '</p>' +
     '<p>এই কোডটি <b>১০ মিনিটের</b> জন্য বৈধ। কোডটি কাউকে দেবেন না।</p>' +
     '<p style="color:#666">আপনি এই অনুরোধ না করে থাকলে এই ইমেইলটি উপেক্ষা করুন।</p></div>';
-  var payload = { Messages: [{ From: { Email: MAILJET_SENDER_EMAIL,
-      Name: MAILJET_SENDER_NAME },
-    To: [{ Email: to }], Subject: subject, TextPart: text, HTMLPart: html }] };
-  var ctrl = null;
-  try {
-    if (typeof AbortController !== 'undefined') {
-      ctrl = new AbortController();
-      setTimeout(function () { ctrl.abort(); }, 15000);
+  var boundary = 'KBDOTP' + Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36);
+  var head = [
+    'From: ' + GMAIL_SENDER_NAME + ' <' + GMAIL_SENDER_EMAIL + '>',
+    'To: ' + to,
+    'Subject: =?UTF-8?B?' + b64utf8(subject) + '?=',
+    'MIME-Version: 1.0',
+    'Content-Type: multipart/alternative; boundary="' + boundary + '"',
+    'Date: ' + new Date().toUTCString()
+  ];
+  var parts = [
+    '--' + boundary,
+    'Content-Type: text/plain; charset=UTF-8',
+    'Content-Transfer-Encoding: base64',
+    '',
+    b64wrap(text),
+    '--' + boundary,
+    'Content-Type: text/html; charset=UTF-8',
+    'Content-Transfer-Encoding: base64',
+    '',
+    b64wrap(html),
+    '--' + boundary + '--'
+  ];
+  /* Dot-stuff any line that starts with '.' so the DATA terminator
+   * (CRLF.CRLF) can never appear inside the message by accident. */
+  return (head.join('\r\n') + '\r\n\r\n' + parts.join('\r\n'))
+    .replace(/(^|\r\n)\./g, '$1..');
+}
+/* One SMTP send: EHLO -> STARTTLS -> EHLO -> AUTH LOGIN -> MAIL FROM ->
+ * RCPT TO -> DATA -> QUIT. Resolves on the 250 after DATA; any failure
+ * (connect, greeting, TLS, auth, recipient, DATA) rejects with
+ * EMAIL_SEND_FAILED. Credentials are never logged or put in errors. */
+function smtpSendMail(from, to, data) {
+  return new Promise(function (resolve, reject) {
+    var settled = false;
+    var sock = null;
+    var buf = '';
+    var pending = [];
+    var replyLines = [];
+    function settle(fn, arg) {
+      if (settled) { return; }
+      settled = true;
+      clearTimeout(timer);
+      try { if (sock) { sock.destroy(); } } catch (e) {}
+      fn(arg);
     }
-  } catch (e1) { ctrl = null; }
-  var auth = Buffer.from(MAILJET_API_KEY + ':' + MAILJET_SECRET_KEY).toString('base64');
-  return fetch(MAILJET_API_URL, { method: 'POST',
-    headers: { 'accept': 'application/json',
-      'authorization': 'Basic ' + auth, 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-    signal: ctrl ? ctrl.signal : undefined })
-    .then(function (r) {
-      if (r.ok) { return; }
-      return r.text().then(function (t) {
-        var err = new Error('email provider HTTP ' + r.status);
-        err.code = 'EMAIL_SEND_FAILED';
-        err.status = r.status;
-        err.detail = String(t || '').slice(0, 200);
-        throw err;
-      });
-    }).catch(function (e) {
-      if (e && e.code === 'EMAIL_SEND_FAILED') { throw e; }
-      var err = new Error('email send failed: ' + (e && e.message ? e.message : 'network error'));
+    function fail(msg) {
+      var err = new Error(msg);
       err.code = 'EMAIL_SEND_FAILED';
-      throw err;
+      settle(reject, err);
+    }
+    var timer = setTimeout(function () { fail('smtp timeout'); }, 15000);
+    function onLine(line) {
+      replyLines.push(line);
+      var m = /^(\d{3})([ -])/.exec(line);
+      if (!m || m[2] === '-') { return; } /* multi-line reply, keep waiting */
+      var code = parseInt(m[1], 10);
+      var text = replyLines.join('\n');
+      replyLines = [];
+      var w = pending.shift();
+      if (w) { w({ code: code, text: text }); }
+    }
+    function onSockData(chunk) {
+      buf += chunk;
+      var i;
+      while ((i = buf.indexOf('\r\n')) !== -1) {
+        onLine(buf.slice(0, i));
+        buf = buf.slice(i + 2);
+      }
+    }
+    function attach(s) {
+      s.setEncoding('utf8');
+      s.on('data', onSockData);
+      s.on('error', function (e) {
+        fail('smtp error: ' + (e && e.message ? e.message : 'socket error'));
+      });
+      s.on('close', function () {
+        if (!settled) { fail('smtp connection closed'); }
+      });
+    }
+    function readReply() {
+      return new Promise(function (res) { pending.push(res); });
+    }
+    function writeLine(s) { sock.write(s + '\r\n'); }
+    function expect(code, what) {
+      return function (r) {
+        if (r.code !== code) {
+          throw new Error('smtp ' + what + ' failed: ' + r.code);
+        }
+        return r;
+      };
+    }
+    sock = net.connect(GMAIL_SMTP_PORT, GMAIL_SMTP_HOST);
+    attach(sock);
+    readReply().then(expect(220, 'greeting')).then(function () {
+      writeLine('EHLO kbd-esports-backend');
+      return readReply().then(expect(250, 'EHLO'));
+    }).then(function () {
+      if (GMAIL_SMTP_NO_TLS) { return; }
+      writeLine('STARTTLS');
+      return readReply().then(expect(220, 'STARTTLS')).then(function () {
+        return new Promise(function (res, rej) {
+          var t = tls.connect({ socket: sock, servername: GMAIL_SMTP_HOST,
+            rejectUnauthorized: !GMAIL_SMTP_TLS_INSECURE }, function () {
+            sock.removeListener('data', onSockData);
+            sock = t;
+            attach(t);
+            res();
+          });
+          t.on('error', function (e) {
+            rej(new Error('smtp TLS error: ' + (e && e.message ? e.message : 'tls error')));
+          });
+        });
+      });
+    }).then(function () {
+      writeLine('EHLO kbd-esports-backend');
+      return readReply().then(expect(250, 'EHLO'));
+    }).then(function () {
+      writeLine('AUTH LOGIN');
+      return readReply().then(expect(334, 'AUTH LOGIN'));
+    }).then(function () {
+      writeLine(b64utf8(GMAIL_USER));
+      return readReply().then(expect(334, 'AUTH username'));
+    }).then(function () {
+      writeLine(b64utf8(GMAIL_APP_PASSWORD));
+      return readReply().then(expect(235, 'AUTH password'));
+    }).then(function () {
+      writeLine('MAIL FROM:<' + from + '>');
+      return readReply().then(expect(250, 'MAIL FROM'));
+    }).then(function () {
+      writeLine('RCPT TO:<' + to + '>');
+      return readReply().then(expect(250, 'RCPT TO'));
+    }).then(function () {
+      writeLine('DATA');
+      return readReply().then(expect(354, 'DATA'));
+    }).then(function () {
+      sock.write(data + '\r\n.\r\n');
+      return readReply().then(expect(250, 'DATA send'));
+    }).then(function () {
+      try { writeLine('QUIT'); sock.end(); } catch (e) {}
+      settle(resolve);
+    }).catch(function (e) {
+      if (e && e.code === 'EMAIL_SEND_FAILED') { settle(reject, e); return; }
+      fail('email send failed: ' + (e && e.message ? e.message : 'smtp error'));
     });
+  });
+}
+function sendOtpEmail(to, otp) {
+  if (!GMAIL_USER || !GMAIL_APP_PASSWORD) {
+    var e0 = new Error('email provider not configured');
+    e0.code = 'EMAIL_NOT_CONFIGURED';
+    return Promise.reject(e0);
+  }
+  return smtpSendMail(GMAIL_SENDER_EMAIL, to, buildOtpMessage(to, otp));
 }
 
 var RTDB = 'https://as-anamul-default-rtdb.firebaseio.com/adwatch/cfg/kbd';
@@ -744,7 +882,7 @@ var userHandlers = {
   /* POST /password_reset_secure.php — HMAC signed when the app sends it.
    * Steps (body.action): send_otp {email} -> verify_otp {email, otp} ->
    * reset_password {email, otp, new_password}. send_otp emails the code
-   * via Mailjet (see sendOtpEmail); if the email fails, it answers 502 and
+   * via Gmail SMTP (see sendOtpEmail); if the email fails, it answers 502 and
    * never claims success. The OTP is returned in the response only when
    * KBD_DEV_OTP=1 (testing only). */
   'POST /password_reset_secure.php': function (req, res, body, raw) {
