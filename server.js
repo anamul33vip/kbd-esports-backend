@@ -3,6 +3,7 @@
  * Storage: Firebase Realtime Database REST (as-anamul project), subtree
  * adwatch/cfg/kbd/. No secret is stored in code or in RTDB.
  * Env vars: KBD_API_KEY, KBD_API_KEY_2 (second app key), MASTER_ADMIN_USER, MASTER_ADMIN_PASS, PORT.
+ * Email (password-reset OTP): BREVO_API_KEY, BREVO_SENDER_EMAIL, BREVO_SENDER_NAME, BREVO_API_URL.
  *
  * HMAC (verified from smali LoginPage.D0 / y4/Q.h):
  *   signature = Base64(HMAC-SHA256(apiKey, endpointPath + timestampMillis + rawJsonBody))
@@ -54,6 +55,72 @@ function walletDataFor(u, app) { return dataForApp(walletOf(u), app); }
 var MASTER_USER = process.env.MASTER_ADMIN_USER || '';
 var MASTER_PASS = process.env.MASTER_ADMIN_PASS || '';
 var DEV_OTP = process.env.KBD_DEV_OTP === '1'; // include reset OTP in response (testing only)
+
+/* Email (password-reset OTP) — Brevo transactional API, zero new deps
+ * (plain fetch, same as the RTDB calls). Env:
+ *   BREVO_API_KEY — required to send. Create at app.brevo.com > Settings >
+ *     SMTP & API > API Keys. Never commit it; Render env only.
+ *   BREVO_SENDER_EMAIL — a sender address verified in Brevo (Senders,
+ *     Domains & Dedicated IPs > Senders); default anamulp587@gmail.com.
+ *   BREVO_SENDER_NAME — default 'KBD Esports'.
+ *   BREVO_API_URL — override for tests only; default the Brevo v3 endpoint.
+ * Why Brevo: free tier 300 emails/day, no card, no domain needed — only the
+ * sender email must be verified (one click in the inbox). Resend was
+ * rejected: without a verified domain it only delivers to its own account
+ * email, and the user has no domain with DNS control. Gmail SMTP needs a
+ * Gmail App Password the user has never sent; see ASSUMPTIONS.md.
+ * If BREVO_API_KEY is unset, send_otp answers 502 EMAIL_NOT_CONFIGURED
+ * instead of pretending the email was sent. */
+var BREVO_API_KEY = process.env.BREVO_API_KEY || '';
+var BREVO_SENDER_EMAIL = process.env.BREVO_SENDER_EMAIL || 'anamulp587@gmail.com';
+var BREVO_SENDER_NAME = process.env.BREVO_SENDER_NAME || 'KBD Esports';
+var BREVO_API_URL = process.env.BREVO_API_URL || 'https://api.brevo.com/v3/smtp/email';
+function sendOtpEmail(to, otp) {
+  if (!BREVO_API_KEY) {
+    var e0 = new Error('email provider not configured');
+    e0.code = 'EMAIL_NOT_CONFIGURED';
+    return Promise.reject(e0);
+  }
+  var subject = 'KBD Esports — পাসওয়ার্ড রিসেট কোড';
+  var text = 'আপনার KBD Esports পাসওয়ার্ড রিসেট কোড: ' + otp + '\n\n' +
+    'এই কোডটি ১০ মিনিটের জন্য বৈধ। কোডটি কাউকে দেবেন না।\n' +
+    'আপনি এই অনুরোধ না করে থাকলে এই ইমেইলটি উপেক্ষা করুন।';
+  var html = '<div style="font-family:sans-serif;max-width:480px;margin:0 auto">' +
+    '<h2>KBD Esports — পাসওয়ার্ড রিসেট</h2>' +
+    '<p>আপনার পাসওয়ার্ড রিসেট কোড:</p>' +
+    '<p style="font-size:32px;font-weight:bold;letter-spacing:6px">' + otp + '</p>' +
+    '<p>এই কোডটি <b>১০ মিনিটের</b> জন্য বৈধ। কোডটি কাউকে দেবেন না।</p>' +
+    '<p style="color:#666">আপনি এই অনুরোধ না করে থাকলে এই ইমেইলটি উপেক্ষা করুন।</p></div>';
+  var payload = { sender: { name: BREVO_SENDER_NAME, email: BREVO_SENDER_EMAIL },
+    to: [{ email: to }], subject: subject, textContent: text, htmlContent: html };
+  var ctrl = null;
+  try {
+    if (typeof AbortController !== 'undefined') {
+      ctrl = new AbortController();
+      setTimeout(function () { ctrl.abort(); }, 15000);
+    }
+  } catch (e1) { ctrl = null; }
+  return fetch(BREVO_API_URL, { method: 'POST',
+    headers: { 'accept': 'application/json', 'api-key': BREVO_API_KEY,
+      'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: ctrl ? ctrl.signal : undefined })
+    .then(function (r) {
+      if (r.ok) { return; }
+      return r.text().then(function (t) {
+        var err = new Error('email provider HTTP ' + r.status);
+        err.code = 'EMAIL_SEND_FAILED';
+        err.status = r.status;
+        err.detail = String(t || '').slice(0, 200);
+        throw err;
+      });
+    }).catch(function (e) {
+      if (e && e.code === 'EMAIL_SEND_FAILED') { throw e; }
+      var err = new Error('email send failed: ' + (e && e.message ? e.message : 'network error'));
+      err.code = 'EMAIL_SEND_FAILED';
+      throw err;
+    });
+}
 
 var RTDB = 'https://as-anamul-default-rtdb.firebaseio.com/adwatch/cfg/kbd';
 var APP_VERSION = '3.0.1';
@@ -668,8 +735,10 @@ var userHandlers = {
 
   /* POST /password_reset_secure.php — HMAC signed when the app sends it.
    * Steps (body.action): send_otp {email} -> verify_otp {email, otp} ->
-   * reset_password {email, otp, new_password}. No email provider is wired in,
-   * so the OTP is returned in the response only when KBD_DEV_OTP=1 (see README). */
+   * reset_password {email, otp, new_password}. send_otp emails the code
+   * via Brevo (see sendOtpEmail); if the email fails, it answers 502 and
+   * never claims success. The OTP is returned in the response only when
+   * KBD_DEV_OTP=1 (testing only). */
   'POST /password_reset_secure.php': function (req, res, body, raw) {
     if (req.headers['x-signature']) {
       var v = verifyHmac(req, '/password_reset_secure.php', raw);
@@ -686,9 +755,20 @@ var userHandlers = {
         var otp = String(Math.floor(100000 + Math.random() * 900000));
         return dbPut(key, { otp: otp, expires_at: nowMs() + 10 * 60 * 1000,
           created_at: iso() }).then(function () {
-          var out = { message: 'OTP Sent! Check Your Email', otp_sent_time: nowMs() };
-          if (DEV_OTP) { out.otp = otp; }
-          ok(res, out);
+          return sendOtpEmail(u.email, otp).then(function () {
+            var out = { message: 'OTP Sent! Check Your Email', otp_sent_time: nowMs() };
+            if (DEV_OTP) { out.otp = otp; }
+            ok(res, out);
+          }, function (e) {
+            /* Never claim success when the email did not go out, and never
+             * leak the OTP in the error. Drop the stored code so a retry
+             * mints a fresh one. */
+            dbDelete(key).catch(function () {});
+            var code = (e && e.code === 'EMAIL_NOT_CONFIGURED')
+              ? 'EMAIL_NOT_CONFIGURED' : 'EMAIL_SEND_FAILED';
+            errJson(res, 502, 'Could not send OTP email. Please try again later.',
+              { error_code: code });
+          });
         });
       }
       return dbGet(key).then(function (rec) {

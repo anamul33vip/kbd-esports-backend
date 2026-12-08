@@ -393,3 +393,51 @@ made a blank dialog with only an Okay button.
   force_update is on, update_info.appversion is the stored latest_version so
   the v3.0 app shows its update dialog with the admin's link; when off it
   stays '3.0' (no dialog). update_info also carries force_update now.
+
+## 2026-12-08 15:00 — Forgot-password OTP email: Brevo wired in (send_otp)
+
+- ROOT CAUSE (confirmed in code): POST /password_reset_secure.php `send_otp`
+  generated a 6-digit OTP, stored it in /reset_otps/{userId} (10-min expiry),
+  and answered 'OTP Sent! Check Your Email' — but NO email was ever sent.
+  verify_otp / reset_password already worked once the user HAD the code.
+- FIX: `send_otp` now emails the code via the Brevo transactional API
+  (POST https://api.brevo.com/v3/smtp/email, plain `fetch`, zero new deps).
+  Bengali subject 'KBD Esports — পাসওয়ার্ড রিসেট কোড', body with the
+  6-digit code + 10-minute expiry. OTP generation, storage, expiry,
+  verify_otp and reset_password are unchanged.
+- HONEST FAILURE: if the email cannot be sent, `send_otp` answers 502
+  `EMAIL_SEND_FAILED` (or 502 `EMAIL_NOT_CONFIGURED` when no API key is set)
+  and never claims success; the stored OTP row is dropped so a retry mints a
+  fresh code. The OTP is never in the response in production (KBD_DEV_OTP=1
+  behaviour unchanged, testing only).
+- PROVIDER CHOICE: Brevo free tier (300 emails/day, no card, no domain
+  needed — only the SENDER email must be verified, one click in the inbox).
+  Resend was REJECTED: without a verified domain it only delivers to its own
+  account email, and the user has no domain with DNS control. Gmail SMTP was
+  the earlier plan (push_and_otp_prep.md) but needs a Gmail App Password the
+  user was asked for 2026-11-01 and again 2026-12-08 14:02 and never sent.
+- ENV (Render): `BREVO_API_KEY` (required; app.brevo.com > Settings > SMTP &
+  API > API Keys — never commit it), `BREVO_SENDER_EMAIL` (default
+  anamulp587@gmail.com — must be verified in Brevo: Senders, Domains &
+  Dedicated IPs > Senders), `BREVO_SENDER_NAME` (default 'KBD Esports'),
+  `BREVO_API_URL` (tests only).
+- STILL NEEDED BEFORE IT WORKS LIVE (not done by this change — no browser
+  access in this session): create the Brevo account with anamulp587@gmail.com,
+  click the verification link in that inbox, verify the sender
+  anamulp587@gmail.com, create the API key, set BREVO_API_KEY in Render, deploy.
+  Until then the live server answers 502 EMAIL_NOT_CONFIGURED on send_otp.
+- TESTED 2026-12-08 (local server on port 3100, stub Brevo on 127.0.0.1:4001,
+  live RTDB, test users otp_test_user / otp_fail_user): 33/33 checks passed —
+  register -> send_otp (stub captured exactly one email, correct To/subject/
+  6-digit code matching the stored OTP, sender anamulp587@gmail.com) ->
+  verify_otp -> reset_password -> login with new password OK / old password
+  401; provider 401 -> 502 EMAIL_SEND_FAILED with no OTP leak and OTP row
+  dropped; no key -> 502 EMAIL_NOT_CONFIGURED; unknown email still 404.
+  All test rows wiped afterwards (users, indexes, reset_otps, sessions,
+  audit logs) — verified clean; the one remaining /reset_otps key belongs to
+  a pre-existing real user and was not touched. Real delivery to a live inbox
+  is NOT yet verified — after the Brevo account + key + deploy, send one real
+  OTP to a test account and confirm it arrives before telling users it works.
+- NOTE: a live probe POST to api.brevo.com from this VM timed out awaiting an
+  approval and was NOT performed; Brevo API reachability from Render is
+  therefore unproven until the first real send after deploy.

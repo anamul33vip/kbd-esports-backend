@@ -24,7 +24,11 @@ needed — there are no dependencies.
 | `KBD_API_KEY` | yes | Static API key shared with the app. HMAC secret and `API-Key` header value. If unset, HMAC verification is skipped (logged at boot). |
 | `MASTER_ADMIN_USER` | yes | Master admin username, seeded on first boot |
 | `MASTER_ADMIN_PASS` | yes | Master admin password (scrypt-hashed at seed, never stored plaintext) |
-| `KBD_DEV_OTP` | no (default 0) | `1` = include the password-reset OTP in the API response. **Testing only, never in production** (there is no email provider wired in). |
+| `KBD_DEV_OTP` | no (default 0) | `1` = include the password-reset OTP in the API response. **Testing only, never in production** (it would leak OTPs). |
+| `BREVO_API_KEY` | yes, for forgot-password email | Brevo transactional API key (app.brevo.com → Settings → SMTP & API → API Keys). Without it, `send_otp` answers 502 `EMAIL_NOT_CONFIGURED` instead of pretending the email was sent. |
+| `BREVO_SENDER_EMAIL` | no (default `anamulp587@gmail.com`) | Sender address, must be verified in Brevo (Senders, Domains & Dedicated IPs → Senders). |
+| `BREVO_SENDER_NAME` | no (default `KBD Esports`) | Display name on the OTP email. |
+| `BREVO_API_URL` | no | Override the Brevo v3 endpoint. Tests only. |
 
 ## HMAC (verified from the APK smali)
 
