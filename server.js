@@ -177,6 +177,28 @@ function audit(action, actor, detail) {
     detail: detail || '', created_at: iso() }).catch(function () {});
 }
 
+/* In-app notifications (v1.4, 2026-12-08): the User app's NotificationsActivity
+ * (bell inbox) reads GET /get_notifications.php and requires:
+ *   id: NUMERIC (optLong) — epoch-millis; created_at: ISO-8601 parseable by
+ *   Instant.parse; category: one of all/announcements/wallet/rewards/matches.
+ * Nothing ever wrote /notifications before this, so the inbox was always
+ * empty. newNotificationId() is monotonic so two rows created in the same
+ * millisecond never collide (and the id stays epoch-millis shaped). */
+var NOTIF_CATEGORIES = ['all', 'announcements', 'wallet', 'rewards', 'matches'];
+var lastNotifId = 0;
+function newNotificationId() {
+  var t = Date.now();
+  if (t <= lastNotifId) { t = lastNotifId + 1; }
+  lastNotifId = t;
+  return t;
+}
+function writeNotification(userId, category, title, body) {
+  var id = newNotificationId();
+  var n = { id: id, user_id: userId, category: category, title: title,
+    body: body, created_at: iso() };
+  return dbPut('/notifications/' + id, n).then(function () { return n; });
+}
+
 /* idempotency: returns stored result if key seen, else null */
 function idemCheck(key) {
   if (!key) { return Promise.resolve(null); }
@@ -1447,16 +1469,41 @@ var userHandlers = {
     });
   },
 
-  /* POST /register_push_device.php — Body: fcm_token, device_id */
+  /* POST /register_push_device.php — Body: fcm_token, device_id
+   * v1.4 (push-device hygiene, no FCM send yet): the app sends this WITH
+   * auth headers, so derive user_id from the Bearer token when present
+   * and store installation_id as device_id. Dedup by fcm_token: a row
+   * with the same token is UPDATED, not duplicated. Unauthenticated
+   * callers still work — user_id stays '' as before. */
   'POST /register_push_device.php': function (req, res, body) {
     var token = String(body.fcm_token || body.device_token || body.push_token || '');
-    var deviceId = String(body.device_id || body.android_id || '');
+    var deviceId = String(body.installation_id || body.device_id || body.android_id || '');
     if (!token && !deviceId) { return errJson(res, 400, 'fcm_token or device_id is required'); }
-    var id = uid('push');
-    return dbPut('/push_devices/' + id, { id: id, fcm_token: token, device_id: deviceId,
-      user_id: body.user_id || '', created_at: iso(),
-      last_device_registration: iso() }).then(function () {
-      ok(res, { message: 'Device registered' });
+    return authUser(req).then(function (u) {
+      var userId = u ? u.id : String(body.user_id || '');
+      var now = iso();
+      return dbList('/push_devices').then(function (rows) {
+        var existing = null;
+        if (token) {
+          for (var i = 0; i < rows.length; i++) {
+            if (rows[i].fcm_token === token) { existing = rows[i]; break; }
+          }
+        }
+        if (existing) {
+          return dbPatch('/push_devices/' + existing.id, { fcm_token: token,
+            device_id: deviceId || existing.device_id || '',
+            user_id: userId || existing.user_id || '',
+            last_device_registration: now }).then(function () {
+            ok(res, { message: 'Device registered' });
+          });
+        }
+        var id = uid('push');
+        return dbPut('/push_devices/' + id, { id: id, fcm_token: token, device_id: deviceId,
+          user_id: userId, created_at: now,
+          last_device_registration: now }).then(function () {
+          ok(res, { message: 'Device registered' });
+        });
+      });
     });
   }
 };
@@ -1714,7 +1761,8 @@ function requireAdmin(req, res, perm) {
 }
 function publicAdmin(a) {
   return { id: a.id, username: a.username, role: a.role,
-    permissions: a.permissions || {}, created_at: a.created_at || '' };
+    permissions: a.permissions || {}, disabled: !!a.disabled,
+    created_at: a.created_at || '' };
 }
 
 var adminHandlers = {
@@ -1959,8 +2007,17 @@ var adminHandlers = {
           d.status = 'rejected'; d.updated_at = iso(); d.rejected_by = a.username;
           d.reject_reason = String(body.reason || '');
           return dbPut('/deposits/' + d.id, d).then(function () {
-            audit('admin.deposit_reject', a.id, 'deposit ' + d.id + ' rejected');
-            ok(res, { deposit: d, message: 'Deposit rejected' });
+            /* v1.4: tell the user WHY in the bell inbox — previously a
+             * reject was silent and the user only saw a stuck deposit. */
+            var reason = d.reject_reason.trim();
+            var txn = String(d.txnid || d.transaction_id || '');
+            var body = reason
+              ? reason + ' — ৳' + num(d.amount, 0) + (txn ? ' (TxnID ' + txn + ')' : '')
+              : 'Your deposit of ৳' + num(d.amount, 0) + ' was rejected. Contact support for details.';
+            return writeNotification(d.user_id, 'wallet', 'Deposit rejected', body).then(function () {
+              audit('admin.deposit_reject', a.id, 'deposit ' + d.id + ' rejected');
+              ok(res, { deposit: d, message: 'Deposit rejected' });
+            });
           });
         }
         return errJson(res, 400, 'Unknown action (approve|reject)');
@@ -2026,8 +2083,17 @@ var adminHandlers = {
             w.status = 'rejected'; w.updated_at = iso(); w.rejected_by = a.username;
             w.reject_reason = String(body.reason || '');
             return dbPut('/withdrawals/' + w.id, w).then(function () {
-              audit('admin.withdraw_reject', a.id, 'withdraw ' + w.id + ' rejected, hold released');
-              ok(res, { withdrawal: w, message: 'Withdrawal rejected, amount released' });
+              /* v1.4: tell the user WHY in the bell inbox (hold is released
+               * above, so the money is back — the notification says so). */
+              var reason = w.reject_reason.trim();
+              var body = reason
+                ? reason + ' — ৳' + num(w.amount, 0) + ' (Ref ' + w.id + ')'
+                : 'Your withdrawal of ৳' + num(w.amount, 0) +
+                  ' was rejected and the amount was released back to your balance. Contact support for details.';
+              return writeNotification(w.user_id, 'wallet', 'Withdrawal rejected', body).then(function () {
+                audit('admin.withdraw_reject', a.id, 'withdraw ' + w.id + ' rejected, hold released');
+                ok(res, { withdrawal: w, message: 'Withdrawal rejected, amount released' });
+              });
             });
           });
         }
@@ -2316,6 +2382,76 @@ var adminHandlers = {
     });
   },
 
+  /* CRUD /admin/notifications.php (v1.4) — admin broadcast / targeted
+   * in-app notifications. Rows land in /notifications, which the User
+   * app's bell inbox reads via GET /get_notifications.php. id is numeric
+   * epoch-millis and created_at is ISO-8601 (the app's hard requirements).
+   * user_id 'all' (default) = broadcast to every user; a user id or
+   * username targets one user only. Perm: 'notices' (same as notices). */
+  'GET /admin/notifications.php': function (req, res) {
+    return requireAdmin(req, res, 'notices').then(function (a) {
+      if (!a) { return; }
+      return dbList('/notifications').then(function (list) {
+        list.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        ok(res, { notifications: list, total: list.length });
+      });
+    });
+  },
+  'POST /admin/notifications.php': function (req, res, body) {
+    return requireAdmin(req, res, 'notices').then(function (a) {
+      if (!a) { return; }
+      var title = String(body.title || '').trim();
+      var nbody = String(body.body || body.text || '').trim();
+      if (!title || !nbody) { return errJson(res, 400, 'title and body are required'); }
+      var category = String(body.category || 'announcements').trim();
+      if (NOTIF_CATEGORIES.indexOf(category) < 0) {
+        return errJson(res, 400, 'category must be one of: ' + NOTIF_CATEGORIES.join(', '));
+      }
+      var target = String(body.user_id || body.username || 'all').trim() || 'all';
+      var resolve = Promise.resolve(target);
+      if (target !== 'all') {
+        /* Accept a user id directly, or a username (resolved to the id). */
+        resolve = findUserById(target).then(function (u) {
+          if (u) { return u.id; }
+          return findUserByName(target).then(function (u2) {
+            if (u2) { return u2.id; }
+            return dbList('/users').then(function (all) {
+              for (var i = 0; i < all.length; i++) {
+                if (String(all[i].username || '').toLowerCase() === target.toLowerCase()) {
+                  return all[i].id;
+                }
+              }
+              return null;
+            });
+          });
+        });
+      }
+      return resolve.then(function (userId) {
+        if (userId === null) { return errJson(res, 404, 'User not found: ' + target); }
+        var id = newNotificationId();
+        var n = { id: id, user_id: userId, category: category, title: title,
+          body: nbody, created_at: iso(), created_by: a.username };
+        return dbPut('/notifications/' + id, n).then(function () {
+          audit('admin.notification_create', a.id,
+            'notification ' + id + ' to ' + userId + ' (' + category + ')');
+          ok(res, { notification: n, message: 'Notification created' });
+        });
+      });
+    });
+  },
+  'DELETE /admin/notifications/{id}.php': function (req, res, body, raw, query, id) {
+    return requireAdmin(req, res, 'notices').then(function (a) {
+      if (!a) { return; }
+      return dbGet('/notifications/' + safeKey(id)).then(function (n) {
+        if (!n) { return errJson(res, 404, 'Notification not found'); }
+        return dbDelete('/notifications/' + safeKey(id)).then(function () {
+          audit('admin.notification_delete', a.id, 'notification ' + id + ' deleted');
+          ok(res, { message: 'Notification deleted' });
+        });
+      });
+    });
+  },
+
   /* CRUD /admin/subadmins.php — master + admin_create only */
   'GET /admin/subadmins.php': function (req, res) {
     return requireAdmin(req, res, 'admin_create').then(function (a) {
@@ -2369,7 +2505,18 @@ var adminHandlers = {
         if (!s) { return errJson(res, 404, 'Sub-admin not found'); }
         if (s.role === 'master') { return errJson(res, 403, 'The master admin cannot be edited here'); }
         var action = String(body.action || 'edit');
-        if (action === 'delete' || action === 'disable') {
+        if (action === 'delete') {
+          /* v1.4: HARD delete — remove the record AND the username index
+           * so the username can be re-created. (Previously delete was a
+           * soft-disable and the name stayed reserved, 409 on re-create.) */
+          return dbDelete('/admins/' + id).then(function () {
+            return dbDelete('/admins_by_name/' + safeKey(String(s.username).toLowerCase()));
+          }).then(function () {
+            audit('admin.subadmin_delete', a.id, 'subadmin ' + s.username + ' hard-deleted');
+            ok(res, { message: 'Sub-admin deleted' });
+          });
+        }
+        if (action === 'disable') {
           return dbPatch('/admins/' + id, { disabled: true }).then(function () {
             audit('admin.subadmin_disable', a.id, 'subadmin ' + s.username + ' disabled');
             ok(res, { message: 'Sub-admin disabled' });
@@ -2377,25 +2524,43 @@ var adminHandlers = {
         }
         if (action === 'enable') {
           return dbPatch('/admins/' + id, { disabled: false }).then(function () {
+            audit('admin.subadmin_enable', a.id, 'subadmin ' + s.username + ' enabled');
             ok(res, { message: 'Sub-admin enabled' });
           });
         }
+        /* v1.4: permissions AND password may be applied in ONE edit call
+         * (previously the permissions branch returned early, so a request
+         * carrying both silently dropped the password change). */
+        var changed = [];
+        var chain = Promise.resolve();
         if (body.permissions) {
-          var perms = clone(s.permissions || {});
-          ALL_PERMS.forEach(function (p) {
-            if (body.permissions[p] !== undefined) { perms[p] = !!body.permissions[p]; }
-          });
-          return dbPatch('/admins/' + id, { permissions: perms }).then(function () {
-            audit('admin.subadmin_edit', a.id, 'subadmin ' + s.username + ' permissions updated');
-            ok(res, { message: 'Permissions updated' });
+          chain = chain.then(function () {
+            var perms = clone(s.permissions || {});
+            ALL_PERMS.forEach(function (p) {
+              if (body.permissions[p] !== undefined) { perms[p] = !!body.permissions[p]; }
+            });
+            return dbPatch('/admins/' + id, { permissions: perms }).then(function () {
+              changed.push('permissions');
+              audit('admin.subadmin_edit', a.id, 'subadmin ' + s.username + ' permissions updated');
+            });
           });
         }
         if (body.password && String(body.password).length >= 6) {
-          return dbPatch('/admins/' + id, { password_hash: hashPassword(String(body.password)) }).then(function () {
-            ok(res, { message: 'Password updated' });
+          chain = chain.then(function () {
+            return dbPatch('/admins/' + id, { password_hash: hashPassword(String(body.password)) }).then(function () {
+              changed.push('password');
+              audit('admin.subadmin_password_reset', a.id, 'subadmin ' + s.username + ' password reset');
+            });
           });
+        } else if (body.password) {
+          return errJson(res, 400, 'Password must be at least 6 characters');
         }
-        return errJson(res, 400, 'Nothing to update (permissions, password, or action)');
+        if (!body.permissions && !body.password) {
+          return errJson(res, 400, 'Nothing to update (permissions, password, or action)');
+        }
+        return chain.then(function () {
+          ok(res, { message: 'Sub-admin updated (' + changed.join(' + ') + ')' });
+        });
       });
     });
   },

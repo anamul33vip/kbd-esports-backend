@@ -91,6 +91,57 @@ refresh call sites (`/auth_login.php`, `/auth_refresh.php`).
    `{history, transactions, total}`.
 10. **`get_notifications.php`**: returns notifications addressed to the user
     or to `all`; the app's FCM path only needs the list shape.
+    [VERIFIED 2026-12-08] The User app's NotificationsActivity reads this
+    endpoint and requires `id` NUMERIC (optLong — epoch-millis),
+    `created_at` ISO-8601 parseable by `Instant.parse`, and `category` one
+    of `all / announcements / wallet / rewards / matches`.
+
+## [VERIFIED] Notifications v1.4 (2026-12-08)
+
+- Rejecting a deposit or withdrawal now also writes a `/notifications` row
+  (`category: "wallet"`, numeric epoch-millis id, ISO `created_at`) with the
+  reject reason in the body, so the affected user sees it in the bell inbox.
+  Before v1.4 nothing ever wrote `/notifications` (live node was null) and
+  a reject was silent.
+- Admin broadcast API (perm `notices`): `POST /admin/notifications.php`
+  `{title, body, category?, user_id?}` (`user_id` defaults to `'all'`;
+  a user id or username targets one user), `GET /admin/notifications.php`
+  (list, newest first), `DELETE /admin/notifications/{id}.php`.
+  Audited as `admin.notification_create` / `admin.notification_delete`.
+- Sub-admin fixes (v1.4): `publicAdmin` now includes `disabled`; `delete`
+  is a REAL hard delete (removes `/admins/{id}` AND `/admins_by_name/{name}`
+  so the username can be re-created; audited `admin.subadmin_delete`);
+  `disable` stays soft; `enable` and password-reset are audited
+  (`admin.subadmin_enable`, `admin.subadmin_password_reset`); one edit
+  request now applies BOTH permissions and password. Dashboard access is
+  unchanged: any logged-in admin (no per-perm gate).
+- Push-device hygiene (v1.4): `POST /register_push_device.php` derives
+  `user_id` from the Bearer token when present, stores `installation_id`
+  as `device_id`, and dedups by `fcm_token` (update instead of duplicate
+  row). Unauthenticated callers still work with `user_id ''`.
+
+## [VERIFIED] FCM push is BLOCKED — no credential exists (2026-12-08)
+
+Real notification-bar push is NOT implemented and CANNOT be implemented
+from this backend as it stands:
+
+- The User app's Firebase project is `khelobangladesh-98538` — the
+  ORIGINAL developer's project, not the user's `as-anamul` project. The
+  app will only accept pushes sent with that project's credentials.
+- Searched `~/workspace/kbd_esports/` and the backend for any FCM server
+  key, service-account JSON (`private_key`), or `google-services.json`:
+  NONE exists. (The only `AAAA…` string found is the dummy bad-HMAC
+  signature in `test_driver.js`, not a key.) No key was invented and no
+  send was faked.
+- The app itself is ready to display a push (`KbdMessagingService`,
+  channel `kbd_updates`, deep-links to NotificationsActivity, subscribes
+  to topic `all_users`) — but sending needs a service-account credential
+  for `khelobangladesh-98538`, which only the original developer can
+  provide (or the app must be rebuilt against a Firebase project the user
+  owns).
+- Working delivery channels today: the in-app notification center
+  (`/get_notifications.php`, fed by v1.4 above) and the notice dialog
+  (`/get_notice.php`).
 11. **`get_notice.php`**: returns the latest active notice as `notice_text` /
     `notice_home` plus the `notices` array.
 12. **`get_support.php`**: `{support_number, support:{support_number},
