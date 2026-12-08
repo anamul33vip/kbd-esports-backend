@@ -122,3 +122,15 @@ refresh call sites (`/auth_login.php`, `/auth_refresh.php`).
     replays. A future hardening step is RTDB transactions or a queue.
 23. **`monthly_won` reset**: accumulated on prize payout; no automatic
     month-start reset exists yet (see #6).
+
+## Fix 2026-12-08 — form-encoded registration (live bug, user-reported)
+- The real app sends POST /register.php as `application/x-www-form-urlencoded`
+  (Volley getParams: username, password, email, phone, deviceid,
+  referedperson?, referstatus=0) — NOT JSON. The original server.js only
+  JSON.parsed the body, so every registration failed with 400 'Invalid JSON
+  body' (confirmed on-device by the user). Fix: readBody now parses
+  form-encoded bodies (and falls back to form parsing when JSON fails and the
+  body looks like key=value pairs). The register handler also accepts the
+  app's field spellings deviceid and referedperson, and echoes device_id.
+- Only registration is form-encoded (verified by grepping all app smali);
+  every other app request is application/json.

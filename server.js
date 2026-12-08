@@ -15,6 +15,7 @@
 
 var http = require('http');
 var crypto = require('crypto');
+var querystring = require('querystring');
 
 var PORT = parseInt(process.env.PORT || '3000', 10);
 var API_KEY = process.env.KBD_API_KEY || '';
@@ -408,12 +409,16 @@ var userHandlers = {
     });
   },
 
-  /* POST /register.php — Body: username, email, password, mobile_number/phone, device_id, referer_id */
+  /* POST /register.php — Body: username, email, password, mobile_number/phone, device_id, referer_id.
+   * NOTE: the real app sends this as application/x-www-form-urlencoded with
+   * fields username, password, email, phone, deviceid, referedperson (optional),
+   * referstatus. Accept all spellings. */
   'POST /register.php': function (req, res, body) {
     var username = String(body.username || '').trim();
     var email = String(body.email || '').trim();
     var password = String(body.password || '');
     var phone = String(body.mobile_number || body.phone || body.mobilenumber || '').trim();
+    var deviceId = String(body.device_id || body.deviceid || '').trim();
     if (!username) { return errJson(res, 400, 'Username is required'); }
     if (!email) { return errJson(res, 400, 'Email is required'); }
     if (!password || password.length < 6) { return errJson(res, 400, 'Password must be at least 6 characters long'); }
@@ -430,7 +435,7 @@ var userHandlers = {
           password_hash: hashPassword(password), status: 'active',
           referral_code: refCode,
           referer_id: int(body.referer_id || body.referral_code ? 0 : 0, 0),
-          referred_by: String(body.referred_by || body.referral_code || '') || null,
+          referred_by: String(body.referred_by || body.referral_code || body.referedperson || body.refered_person || '') || null,
           wallet: { balance: 0, bonus: 0, amountwon: 0, kill: 0, paid: 0,
             totalplayed: 0, transaction: 0, withdrawableamount: 0, held: 0 },
           created_at: iso(), last_login_time: iso() };
@@ -440,10 +445,10 @@ var userHandlers = {
             dbPut('/users_by_email/' + safeKey(email.toLowerCase()), { uid: id })
           ]);
         }).then(function () {
-          return issueTokens(u, body.device_id).then(function (t) {
+          return issueTokens(u, deviceId).then(function (t) {
             audit('auth.register', id, 'registered username=' + username);
             ok(res, { access_token: t.access_token, refresh_token: t.refresh_token,
-              device_id: body.device_id || '', token: t.access_token,
+              device_id: deviceId, token: t.access_token,
               username: username, user: publicUser(u),
               message: 'Registration Successful! Logging in...' });
           });
@@ -1857,13 +1862,36 @@ function readBody(req) {
       var raw = Buffer.concat(chunks).toString('utf8');
       var body = {};
       if (raw) {
-        try { body = JSON.parse(raw); if (!isObj(body)) { body = {}; } }
-        catch (e) { body = { _parse_error: true }; }
+        // The User App sends JSON for most endpoints, but registration
+        // (RegistrationActivity) sends application/x-www-form-urlencoded
+        // (Volley getParams). Accept both; fall back to form parsing when
+        // JSON fails so a wrong/missing Content-Type never 400s a real app.
+        var ct = String(req.headers['content-type'] || '');
+        if (ct.indexOf('application/x-www-form-urlencoded') !== -1) {
+          body = plainForm(querystring.parse(raw));
+        } else {
+          try { body = JSON.parse(raw); if (!isObj(body)) { body = {}; } }
+          catch (e) {
+            // Fallback: form data is always key=value pairs; a body with no
+            // '=' is neither JSON nor a form, so it is a real parse error.
+            var f = (raw.indexOf('=') !== -1) ? plainForm(querystring.parse(raw)) : {};
+            if (f && Object.keys(f).length) { body = f; }
+            else { body = { _parse_error: true }; }
+          }
+        }
       }
       resolve({ raw: raw, body: body });
     });
     req.on('error', function () { resolve({ raw: '', body: {} }); });
   });
+}
+// querystring.parse returns a null-prototype object; normalize to plain {}.
+function plainForm(o) {
+  var out = {};
+  if (o && typeof o === 'object') {
+    for (var k in o) { out[k] = o[k]; }
+  }
+  return out;
 }
 
 var server = http.createServer(function (req, res) {
