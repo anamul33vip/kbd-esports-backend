@@ -142,3 +142,60 @@ refresh call sites (`/auth_login.php`, `/auth_refresh.php`).
   accept a signature/header matching EITHER KBD_API_KEY or KBD_API_KEY_2.
   Set KBD_API_KEY_2 in Render before deploying, or the second app's logins
   will 401 INVALID_SIGNATURE. Key values are never stored in code or repo.
+
+## v1.1 (2026-12-08) — Admin v1.1 features, all verified against the v3.0 app's smali
+- Smali-audited field names (the app uses getString(), NOT optString(), for
+  most of these — a missing key throws and the screen shows nothing):
+  * Banners: GET /get_banners.php returns {banners:[{id:int, imagelink,
+    menuID}]} — menuID is the tap URL opened with ACTION_VIEW (empty = no
+    action). The endpoint was missing entirely before v1.1.
+  * Notice: GET /get_notice.php returns BOTH notice_text AND notice_home
+    (the fragment getString()s notice_home even though it only displays
+    notice_text; a missing key throws).
+  * Rules: AllRules POSTs /get_rules.php {"game_type": one of freefire,
+    freefirecs, pubg, pubgtdm, efootball, tournament} and shows ONLY the
+    LAST rule's text in a single TextView — so the backend returns ONE
+    combined item (rule_text = texts joined with <br/><br/>).
+  * Developers: GET /developers.php returns data as a non-null HTML STRING
+    (the app optString("data")s it); a JSON null rendered as the literal
+    word "null" — that was the video's bug.
+  * Payment numbers: /paymentinstruction.php returns {success:true,
+    data:[{bkash_number, nagad_number, rocket_number, addmoney, roomid,
+    matchjoin, bkash_merchant}]} — all 7 getString()d by AddMoneyPage.
+  * Payment images/guides: /get_payment_images.php returns {success:true,
+    slots:{bkash_send_money_banner, bkash_payment_banner, nagad_banner,
+    rocket_banner, bkash_send_money_guide, bkash_payment_guide,
+    nagad_guide, rocket_guide}}.
+  * Payment methods: /get_payment_methods.php returns success + 4
+    optBoolean flags bkash_send/bkash_payment/nagad/rocket (y4/K).
+    NOTE: nagad/rocket are BOOLEANS here, not numbers — optBoolean on a
+    number string returns false (method disabled). Numbers live in
+    paymentinstruction.php / methods[] / payment{}.
+  * Support: /get_support.php returns {success:true,
+    support:[{support_number}]} — support MUST be an ARRAY.
+  * Leaderboard: /get_monthly_leaderboard.php and
+    /get_alltime_leaderboard.php return {success, top:[{rank, username,
+    matches, amount_won, prize}], prizes:[{rank, prize}], me:null,
+    total_prize, month} (y4/u.c + y4/s.a). Prizes are server-driven from
+    the leaderboard setting.
+- Deposit bonus: setting deposit_bonus {tiers:[{min_amount, bonus}]}
+  (video: 299->50, 499->100, 999->250). Applied in the deposit APPROVE
+  handler (highest tier reached); recorded as a deposit_bonus wallet
+  transaction and on the deposit record.
+- Withdraw daily limit: setting withdraw {daily_max_count, daily_max_amount}
+  (video: 1/day, max 500). Enforced in the withdraw request handler
+  (counts today's pending+approved); errors DAILY_WITHDRAW_COUNT /
+  DAILY_WITHDRAW_AMOUNT. A missing return-value bug (errJson returns
+  undefined, so a rejected request continued to hold funds) was fixed —
+  the daily check now returns a boolean.
+- Leaderboard admin: GET/POST /admin/leaderboard.php (perm settings).
+  Lazy monthly reset: when settings.leaderboard_month != current YYYY-MM,
+  the previous month's top-10 are archived to /leaderboard_history/{month}
+  with their configured prizes, monthly_won is zeroed for all users, and
+  the month is stamped. POST action=distribute credits the current
+  month's top-10 per configured prizes, idempotent via
+  /leaderboard_distributions/{month}; action=reset forces the reset.
+  GET /get_winners_history.php now merges /results winners AND
+  /leaderboard_history winners so the Winners History tab shows both.
+- No secret (API key, token, password) is in server.js, the Admin APK, or
+  any file in this repo. Keys come from Render env vars only.

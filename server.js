@@ -41,6 +41,10 @@ function randToken() { return crypto.randomBytes(32).toString('hex'); }
 function safeKey(s) {
   return String(s == null ? '' : s).replace(/[.$#\[\]\/]/g, '_').slice(0, 200);
 }
+function escHtml(s) {
+  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
 function isObj(v) { return v && typeof v === 'object' && !Array.isArray(v); }
 function num(v, d) { var n = parseFloat(v); return isNaN(n) ? (d || 0) : n; }
 function int(v, d) { var n = parseInt(v, 10); return isNaN(n) ? (d || 0) : n; }
@@ -260,7 +264,11 @@ var DEFAULT_SETTINGS = {
   payment: { bkash: '', bkash_merchant: '', nagad: '', rocket: '' },
   addmoney: { min: 50, max: 25000, bkash_min: 50, bkash_max: 25000,
     nagad_min: 50, nagad_max: 25000, rocket_min: 50, rocket_max: 25000 },
-  withdraw: { min: 100, max: 25000 },
+  withdraw: { min: 100, max: 25000, daily_max_count: 1, daily_max_amount: 500 },
+  deposit_bonus: { tiers: [ { min_amount: 299, bonus: 50 },
+    { min_amount: 499, bonus: 100 }, { min_amount: 999, bonus: 250 } ] },
+  leaderboard: { total_prize: 2000,
+    prizes: [500, 400, 300, 250, 150, 100, 90, 80, 70, 60] },
   app_update: { version: APP_VERSION, version_code: APP_CODE, latest_version: APP_VERSION,
     latest_code: APP_CODE, force_update: false, changelogs: 'Bug fixes and improvements.',
     link: '', date: '' },
@@ -271,9 +279,9 @@ var DEFAULT_SETTINGS = {
     bkash_payment_guide: 'bKash Payment: pay to the merchant number shown, then submit the 10-character TrxID.',
     nagad_guide: 'Nagad Send Money: send the amount to the Nagad number shown, then submit the 8-character TrxID.',
     rocket_guide: 'Rocket Send Money: send the amount to the Rocket number shown, then submit the 10-digit TrxID.' },
-  rules: [ { rule_text: 'Respect all players and play fair. Cheating or abusing the system leads to a ban.', rule_category: 'General' } ],
+  rules: [ { rule_text: 'Respect all players and play fair. Cheating or abusing the system leads to a ban.', rule_category: 'freefire' } ],
   notices: [],
-  developers: [ { name: 'KBD Esports', role: 'Development Team' } ],
+  developers: [ { name: 'KBD Esports', role: 'Development Team', info: '', link: '' } ],
   referral: { refermessage: 'Join KBD Esports, an eSports Platform. Join Daily Matches & Get Rewards.',
     bonus: 0 }
 };
@@ -767,20 +775,35 @@ var userHandlers = {
     });
   },
 
-  /* GET /get_winners_history.php?month= (YYYY-MM) */
+  /* GET /get_winners_history.php?month= (YYYY-MM)
+   * Merges match-result winners (/results) AND monthly leaderboard prize
+   * winners (/leaderboard_history), so the Winners History tab shows both. */
   'GET /get_winners_history.php': function (req, res, body, raw, query) {
-    return dbList('/results').then(function (all) {
+    return Promise.all([dbList('/results'), dbList('/leaderboard_history')]).then(function (r) {
+      var all = r[0];
       var list = all;
       if (query.month) {
-        list = list.filter(function (r) { return String(r.month || '').indexOf(String(query.month)) === 0; });
+        list = list.filter(function (x) { return String(x.month || '').indexOf(String(query.month)) === 0; });
       }
       var winners = [];
-      list.forEach(function (r) {
-        (r.winners || []).forEach(function (w) {
-          winners.push({ matchno: r.matchno, matchtitle: r.matchtitle || '',
+      list.forEach(function (x) {
+        (x.winners || []).forEach(function (w) {
+          winners.push({ matchno: x.matchno || '', matchtitle: x.matchtitle || 'Leaderboard',
             username: w.username || w.player_name || '', player_name: w.username || w.player_name || '',
             rank: w.rank || 0, prize: w.prize || w.amount || 0,
-            amount_won: w.prize || w.amount || 0, month: r.month || '', date: r.created_at || '' });
+            amount_won: w.prize || w.amount || 0, month: x.month || '', date: x.created_at || '' });
+        });
+      });
+      var hist = r[1];
+      if (query.month) {
+        hist = hist.filter(function (h) { return String(h.month || '').indexOf(String(query.month)) === 0; });
+      }
+      hist.forEach(function (h) {
+        (h.winners || []).forEach(function (w) {
+          winners.push({ matchno: '', matchtitle: 'Leaderboard ' + (h.month || ''),
+            username: w.username || w.player_name || '', player_name: w.username || w.player_name || '',
+            rank: w.rank || 0, prize: w.prize || w.amount || 0,
+            amount_won: w.prize || w.amount || 0, month: h.month || '', date: h.archived_at || h.distributed_at || '' });
         });
       });
       ok(res, { winners: winners, history: winners, total: winners.length });
@@ -846,27 +869,67 @@ var userHandlers = {
         { method: 'nagad', name: 'Nagad', number: p.nagad || '', type: 'send_money', enabled: !!p.nagad },
         { method: 'rocket', name: 'Rocket', number: p.rocket || '', type: 'send_money', enabled: !!p.rocket }
       ];
-      ok(res, { methods: methods, payment: p, bkash: p.bkash || '',
+      /* y4/K reads ONLY these four optBoolean flags (default true) to
+       * enable/disable each method. NOTE: `nagad`/`rocket` MUST be
+       * booleans here — y4/K does optBoolean("nagad")/optBoolean("rocket"),
+       * which returns false for a number string. The actual payment
+       * NUMBERS come from /paymentinstruction.php (bkash_number etc.) and
+       * are also in the methods[]/payment objects below. */
+      ok(res, { success: true, methods: methods, payment: p, bkash: p.bkash || '',
         bkash_merchant: p.bkash_merchant || '', bkashmerchant: p.bkash_merchant || '',
-        nagad: p.nagad || '', rocket: p.rocket || '', addmoney: true });
+        addmoney: true,
+        bkash_send: !!p.bkash, bkash_payment: !!p.bkash_merchant,
+        nagad: !!p.nagad, rocket: !!p.rocket });
     });
   },
 
-  /* GET /get_payment_images.php */
+  /* GET /get_payment_images.php
+   * y4/G reads optBoolean("success") then optJSONObject("slots") and turns
+   * it into a Map keyed by slot name. Slots hold BOTH the banner image
+   * URLs and the per-method guide texts. */
   'GET /get_payment_images.php': function (req, res) {
     return getSettings().then(function (s) {
       var img = s.payment_images || {};
-      ok(res, { images: img, bkash_send_money_banner: img.bkash_send_money_banner || '',
+      var ins = s.payment_instructions || {};
+      var slots = {
+        bkash_send_money_banner: img.bkash_send_money_banner || '',
+        bkash_payment_banner: img.bkash_payment_banner || '',
+        nagad_banner: img.nagad_banner || '',
+        rocket_banner: img.rocket_banner || '',
+        bkash_send_money_guide: ins.bkash_send_money_guide || '',
+        bkash_payment_guide: ins.bkash_payment_guide || '',
+        nagad_guide: ins.nagad_guide || '',
+        rocket_guide: ins.rocket_guide || ''
+      };
+      ok(res, { success: true, slots: slots, images: img,
+        bkash_send_money_banner: img.bkash_send_money_banner || '',
         bkash_payment_banner: img.bkash_payment_banner || '',
         nagad_banner: img.nagad_banner || '', rocket_banner: img.rocket_banner || '' });
     });
   },
 
-  /* GET /paymentinstruction.php */
+  /* GET /paymentinstruction.php
+   * y4/H reads getBoolean("success") then getJSONArray("data"); the
+   * AddMoneyPage callback takes data[0] and getString()s ALL of:
+   * bkash_number, nagad_number, rocket_number, addmoney, roomid,
+   * matchjoin, bkash_merchant — every one is REQUIRED (a missing key
+   * throws and no payment numbers are saved). This is where the User
+   * app gets the payment NUMBERS shown on the Add Money screen. */
   'GET /paymentinstruction.php': function (req, res) {
     return getSettings().then(function (s) {
+      var p = s.payment || {};
       var ins = s.payment_instructions || {};
-      ok(res, { instructions: ins, bkash_send_money_guide: ins.bkash_send_money_guide || '',
+      var row = {
+        bkash_number: p.bkash || '',
+        nagad_number: p.nagad || '',
+        rocket_number: p.rocket || '',
+        addmoney: ins.addmoney || ins.bkash_send_money_guide || '',
+        roomid: ins.roomid || '',
+        matchjoin: ins.matchjoin || '',
+        bkash_merchant: p.bkash_merchant || ''
+      };
+      ok(res, { success: true, data: [row], instructions: [row],
+        bkash_send_money_guide: ins.bkash_send_money_guide || '',
         bkash_payment_guide: ins.bkash_payment_guide || '',
         nagad_guide: ins.nagad_guide || '', rocket_guide: ins.rocket_guide || '' });
     });
@@ -888,7 +951,34 @@ var userHandlers = {
         if (amount > num(lim.max, 25000)) { return errJson(res, 400, 'Amount is above the maximum withdraw limit', { max: lim.max }); }
         if (['bkash', 'nagad', 'rocket'].indexOf(method) < 0) { return errJson(res, 400, 'Select a valid payment method'); }
         if (!mobile) { return errJson(res, 400, 'Mobile number is required'); }
-        return idemCheck(idemKey).then(function (prev) {
+        // Daily withdraw limits (settings.withdraw.daily_max_count / daily_max_amount).
+        var dmc = int(lim.daily_max_count, 0), dma = num(lim.daily_max_amount, 0);
+        var today = iso().slice(0, 10);
+        var dailyCheck = Promise.resolve();
+        if (dmc > 0 || dma > 0) {
+          dailyCheck = dbList('/withdrawals').then(function (all) {
+            var mine = all.filter(function (x) {
+              return x.user_id === u.id && (x.status === 'pending' || x.status === 'approved') &&
+                String(x.created_at || '').slice(0, 10) === today;
+            });
+            var sum = 0; mine.forEach(function (x) { sum += num(x.amount, 0); });
+            if (dmc > 0 && mine.length >= dmc) {
+              errJson(res, 400, 'Daily withdraw limit reached: only ' + dmc +
+                ' withdraw per day is allowed', { error_code: 'DAILY_WITHDRAW_COUNT' });
+              return true;
+            }
+            if (dma > 0 && sum + amount > dma) {
+              errJson(res, 400, 'Daily withdraw amount limit is ৳' + dma +
+                ' (you have already requested ৳' + sum + ' today)',
+                { error_code: 'DAILY_WITHDRAW_AMOUNT', daily_max_amount: dma, today_total: sum });
+              return true;
+            }
+            return false;
+          });
+        }
+        return dailyCheck.then(function (blocked) {
+          if (blocked) { return; }
+          return idemCheck(idemKey).then(function (prev) {
           if (prev) { return ok(res, prev); }
           var w = walletOf(u);
           if (amount > w.withdrawableamount) {
@@ -910,6 +1000,7 @@ var userHandlers = {
             });
           });
         });
+        });
       });
     });
   },
@@ -928,6 +1019,30 @@ var userHandlers = {
         });
         ok(res, { history: hist, transactions: hist, total: hist.length });
       });
+    });
+  },
+
+  /* GET /get_banners.php — active home banners, ordered by `order` then created_at */
+  'GET /get_banners.php': function (req, res) {
+    return dbList('/banners').then(function (list) {
+      var active = list.filter(function (b) { return b.active !== false; });
+      active.sort(function (a, b) {
+        return num(a.order, 0) - num(b.order, 0) ||
+          String(a.created_at || '').localeCompare(String(b.created_at || ''));
+      });
+      var out = active.map(function (b) {
+        /* The User app's home banner parser (l$d) REQUIRES exactly:
+         * id (int), imagelink (image URL), menuID (tap URL, opened with
+         * ACTION_VIEW; empty = no tap action). Keep the extra aliases for
+         * other clients/admin debugging. */
+        var img = b.image || b.image_url || '';
+        var tap = b.action || b.link || '';
+        return { id: num(b.id, 0), title: b.title || '', imagelink: img,
+          menuID: tap, image: img, image_url: img, banner_image: img,
+          link: tap, url: tap, action: tap,
+          order: num(b.order, 0), active: b.active !== false };
+      });
+      ok(res, { banners: out, data: out, total: out.length });
     });
   },
 
@@ -956,19 +1071,42 @@ var userHandlers = {
     });
   },
 
-  /* GET /get_rules.php */
+  /* GET /get_rules.php — returns the raw rules list (admin/debug).
+   * POST /get_rules.php — the User app's AllRules screen POSTs
+   * {"game_type": "freefire"|"freefirecs"|"pubg"|"pubgtdm"|"efootball"|"tournament"}
+   * and shows ONLY the LAST rule's text in a single TextView, so the rules
+   * for that game_type are combined into ONE item whose rule_text is the
+   * complete HTML. rule_category is stored as the game_type value. */
   'GET /get_rules.php': function (req, res) {
     return getSettings().then(function (s) {
       var rules = s.rules || [];
       ok(res, { rules: rules, data: rules });
     });
   },
+  'POST /get_rules.php': function (req, res, body) {
+    return getSettings().then(function (s) {
+      var gt = String(body.game_type || body.gametype || '').trim();
+      var all = s.rules || [];
+      var list = gt ? all.filter(function (r) { return String(r.rule_category || '') === gt; }) : all;
+      if (!list.length) { ok(res, { rules: [], data: [] }); return; }
+      var html = list.map(function (r) { return String(r.rule_text || ''); })
+        .filter(function (t) { return t; }).join('<br/><br/>');
+      var first = list[0];
+      ok(res, { rules: [ { id: 1, rule_text: html, rule_category: gt || (first.rule_category || ''),
+        created_at: first.created_at || '', updated_at: first.updated_at || '' } ],
+        data: list });
+    });
+  },
 
-  /* GET /get_support.php */
+  /* GET /get_support.php
+   * The User app's AddMoneyPage support callback reads:
+   *   optJSONArray("support") -> [0].getString("support_number"),
+   * gated on optBoolean("success"). So `support` MUST be an ARRAY. */
   'GET /get_support.php': function (req, res) {
     return getSettings().then(function (s) {
-      ok(res, { support_number: s.support_number || '',
-        support: { support_number: s.support_number || '' },
+      var num = s.support_number || '';
+      ok(res, { success: true, support_number: num,
+        support: [{ support_number: num }],
         whatsapp_link: s.whatsapp_link || '', whatsapplink: s.whatsapp_link || '' });
     });
   },
@@ -985,10 +1123,27 @@ var userHandlers = {
     });
   },
 
-  /* GET /developers.php */
+  /* GET /developers.php — the User app reads ONLY "data" as a STRING and
+   * renders it as HTML in a single TextView. A null/array data renders the
+   * literal word "null" (or raw JSON) on screen, so ALWAYS return a non-null
+   * HTML string composed from the developers list. */
   'GET /developers.php': function (req, res) {
     return getSettings().then(function (s) {
-      ok(res, { developers: s.developers || [], data: s.developers || [] });
+      var devs = s.developers || [];
+      var html;
+      if (typeof devs === 'string') { html = devs; }
+      else if (devs.length) {
+        html = devs.map(function (d) {
+          var parts = [];
+          if (d.name) { parts.push('<b>' + escHtml(d.name) + '</b>'); }
+          if (d.role) { parts.push(escHtml(d.role)); }
+          if (d.info) { parts.push(escHtml(d.info)); }
+          if (d.link) { parts.push(escHtml(d.link)); }
+          return parts.join('<br/>');
+        }).filter(function (p) { return p; }).join('<br/><br/>');
+      } else { html = ''; }
+      if (!html) { html = '<b>KBD Esports</b><br/>Development Team'; }
+      ok(res, { developers: devs, data: html });
     });
   },
 
@@ -1018,6 +1173,20 @@ var userHandlers = {
     });
   }
 };
+
+/* Deposit bonus: highest tier whose min_amount the deposit reaches.
+ * Tiers come from settings.deposit_bonus.tiers [{min_amount, bonus}].
+ * Returns 0 when no tier matches. */
+function depositBonusFor(amount, cfg) {
+  var tiers = (cfg && cfg.tiers) || [];
+  var best = 0;
+  tiers.forEach(function (t) {
+    if (num(amount, 0) >= num(t.min_amount, 0) && num(t.bonus, 0) > best) {
+      best = num(t.bonus, 0);
+    }
+  });
+  return best;
+}
 
 /* deposit shared by addmoneyauto_v3 + notify_deposit */
 function depositRequest(req, res, u, body) {
@@ -1094,21 +1263,96 @@ function resultsFor(matchno, res) {
       matchtitle: r.matchtitle || '', totalwinprize: num(r.total_prize, 0) });
   });
 }
-function leaderboard(kind, res) {
+function currentMonthStr() { return new Date().toISOString().slice(0, 7); }
+
+/* Top rows for a leaderboard kind ('monthly' by wallet.monthly_won,
+ * 'alltime' by wallet.amountwon). Shared by user + admin endpoints. */
+function topRows(kind, limit) {
   return dbList('/users').then(function (users) {
-    var month = new Date().toISOString().slice(0, 7);
+    var month = currentMonthStr();
     var rows = users.filter(function (u) { return u.status !== 'banned'; }).map(function (u) {
       var w = u.wallet || {};
       var score = kind === 'monthly' ? num(w.monthly_won, 0) : num(w.amountwon, 0);
       return { user_id: u.id, username: u.username, player_name: u.username,
         rank: 0, amount_won: num(w.amountwon, 0), wonamount: num(w.amountwon, 0),
         totalwinprize: num(w.amountwon, 0), totalkill: num(w.kill, 0), kill: num(w.kill, 0),
-        totalplayed: num(w.totalplayed, 0), score: score, month: month };
+        totalplayed: num(w.totalplayed, 0), matches: num(w.totalplayed, 0),
+        monthly_won: num(w.monthly_won, 0),
+        score: score, month: month };
     });
     rows.sort(function (a, b) { return b.score - a.score || b.amount_won - a.amount_won; });
-    rows = rows.slice(0, 20);
+    rows = rows.slice(0, limit || 20);
     rows.forEach(function (r, i) { r.rank = i + 1; });
-    ok(res, { topusers: rows, leaderboard: rows, top: rows, month: month });
+    return rows;
+  });
+}
+
+/* Lazy monthly reset: when the stored leaderboard_month differs from the
+ * current YYYY-MM, archive the previous month's top-10 (by monthly_won) into
+ * /leaderboard_history/{month} with their configured prizes, then zero
+ * monthly_won for all users and stamp the new month. No-op when current.
+ * First run ever (no stored month): just stamp it, no archive. */
+function maybeResetMonthly() {
+  var cur = currentMonthStr();
+  return dbGet('/settings/leaderboard_month').then(function (stored) {
+    var prev = stored && stored.month ? stored.month : null;
+    if (prev === cur) { return { reset: false, month: cur }; }
+    if (!prev) {
+      return dbPut('/settings/leaderboard_month', { month: cur }).then(function () {
+        return { reset: false, month: cur };
+      });
+    }
+    return getSettings().then(function (s) {
+      var prizes = ((s.leaderboard || {}).prizes) || [];
+      return dbList('/users').then(function (users) {
+        var rows = users.filter(function (u) { return u.status !== 'banned'; })
+          .map(function (u) {
+            return { user_id: u.id, username: u.username,
+              monthly_won: num((u.wallet || {}).monthly_won, 0) };
+          })
+          .sort(function (a, b) { return b.monthly_won - a.monthly_won; })
+          .slice(0, 10);
+        var winners = rows.map(function (r, i) {
+          return { user_id: r.user_id, username: r.username, rank: i + 1,
+            amount_won: r.monthly_won, prize: num(prizes[i], 0), month: prev };
+        });
+        var entry = { month: prev, total_prize: num((s.leaderboard || {}).total_prize, 0),
+          winners: winners, archived_at: iso(), distributed: false };
+        return dbPut('/leaderboard_history/' + prev, entry).then(function () {
+          var saves = users.map(function (u) {
+            if (!u.wallet) { return Promise.resolve(); }
+            u.wallet.monthly_won = 0;
+            return saveUser(u);
+          });
+          return Promise.all(saves).then(function () {
+            return dbPut('/settings/leaderboard_month', { month: cur }).then(function () {
+              audit('leaderboard.month_reset', 'system', 'monthly reset ' + prev + ' -> ' + cur);
+              return { reset: true, month: cur, archived_month: prev, winners: winners };
+            });
+          });
+        });
+      });
+    });
+  });
+}
+
+function leaderboard(kind, res) {
+  var run = kind === 'monthly' ? maybeResetMonthly().then(function () { return topRows(kind, 20); })
+    : topRows(kind, 20);
+  return run.then(function (rows) {
+    return getSettings().then(function (s) {
+      var lb = s.leaderboard || {};
+      var prizes = (lb.prizes || []).map(function (p, i) {
+        return { rank: i + 1, prize: num(p, 0) };
+      });
+      /* The User app's TopPlayers parser (y4/u.c) reads:
+       *   "prizes" [{rank, prize}] — server-driven prize table (the video's
+       *   500/400/300/... list), "top" [player rows], "me" (the caller's
+       *   own rank, null when the public endpoint is used without auth). */
+      ok(res, { success: true, topusers: rows, leaderboard: rows, top: rows,
+        prizes: prizes, total_prize: num(lb.total_prize, 0), me: null,
+        month: currentMonthStr() });
+    });
   });
 }
 
@@ -1357,15 +1601,29 @@ var adminHandlers = {
         var action = String(body.action || '');
         if (action === 'approve') {
           var ref = String(body.payment_reference || body.reference || '');
-          return applyWallet(d.user_id, function (w) {
-            w.balance += d.amount;
-            return { type: 'deposit', amount: d.amount, note: 'Deposit approved ' + d.txnid };
-          }, { type: 'deposit', reference: d.txnid }).then(function () {
-            d.status = 'approved'; d.payment_reference = ref; d.updated_at = iso();
-            d.approved_by = a.username;
-            return dbPut('/deposits/' + d.id, d).then(function () {
-              audit('admin.deposit_approve', a.id, 'deposit ' + d.id + ' ' + d.amount + ' ref=' + ref);
-              ok(res, { deposit: d, message: 'Deposit approved and credited' });
+          return getSettings().then(function (s) {
+            var bonus = depositBonusFor(d.amount, s.deposit_bonus);
+            return applyWallet(d.user_id, function (w) {
+              w.balance += d.amount;
+              return { type: 'deposit', amount: d.amount, note: 'Deposit approved ' + d.txnid };
+            }, { type: 'deposit', reference: d.txnid }).then(function () {
+              var p = Promise.resolve();
+              if (bonus > 0) {
+                p = applyWallet(d.user_id, function (w) {
+                  w.balance += bonus; w.bonus += bonus;
+                  return { type: 'deposit_bonus', amount: bonus,
+                    note: 'Deposit bonus for ৳' + d.amount + ' deposit' };
+                }, { type: 'deposit_bonus', reference: d.txnid });
+              }
+              return p.then(function () {
+                d.status = 'approved'; d.payment_reference = ref; d.updated_at = iso();
+                d.approved_by = a.username; d.bonus = bonus;
+                return dbPut('/deposits/' + d.id, d).then(function () {
+                  audit('admin.deposit_approve', a.id, 'deposit ' + d.id + ' ' + d.amount +
+                    (bonus > 0 ? ' + bonus ' + bonus : '') + ' ref=' + ref);
+                  ok(res, { deposit: d, bonus: bonus, message: 'Deposit approved and credited' });
+                });
+              });
             });
           });
         } else if (action === 'reject') {
@@ -1598,7 +1856,10 @@ var adminHandlers = {
       if (!a) { return; }
       var id = uid('ban');
       var b = { id: id, title: String(body.title || ''), image: String(body.image || body.image_url || ''),
-        link: String(body.link || ''), active: body.active !== false, created_at: iso() };
+        image_url: String(body.image || body.image_url || ''),
+        link: String(body.link || ''), action: String(body.action || body.link || ''),
+        order: int(body.order, 0),
+        active: body.active !== false, created_at: iso() };
       return dbPut('/banners/' + id, b).then(function () {
         audit('admin.banner_create', a.id, 'banner ' + id);
         ok(res, { banner: b });
@@ -1627,7 +1888,7 @@ var adminHandlers = {
       return dbGet('/banners/' + safeKey(id)).then(function (b) {
         if (!b) { return errJson(res, 404, 'Banner not found'); }
         var patch = {};
-        ['title', 'image', 'image_url', 'link', 'active'].forEach(function (f) {
+        ['title', 'image', 'image_url', 'link', 'action', 'order', 'active'].forEach(function (f) {
           if (body[f] !== undefined) { patch[f] = body[f]; }
         });
         return dbPatch('/banners/' + id, patch).then(function () {
@@ -1790,7 +2051,7 @@ var adminHandlers = {
       var patch = {};
       ['maintenance', 'support_number', 'whatsapp_link', 'payment', 'addmoney',
        'withdraw', 'app_update', 'payment_images', 'payment_instructions',
-       'rules', 'developers', 'referral'].forEach(function (f) {
+       'rules', 'developers', 'referral', 'deposit_bonus', 'leaderboard'].forEach(function (f) {
         if (body[f] !== undefined) { patch[f] = body[f]; }
       });
       if (!Object.keys(patch).length) { return errJson(res, 400, 'No settings fields provided'); }
@@ -1809,6 +2070,76 @@ var adminHandlers = {
         list.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
         var limit = Math.max(1, Math.min(200, int(query.limit, 50)));
         ok(res, { logs: list.slice(0, limit), total: list.length });
+      });
+    });
+  },
+
+  /* GET /admin/leaderboard.php — monthly + all-time top 20, prize config,
+   * current month, distributions, winners history. Admin-auth only (perm 'settings'). */
+  'GET /admin/leaderboard.php': function (req, res) {
+    return requireAdmin(req, res, 'settings').then(function (a) {
+      if (!a) { return; }
+      return getSettings().then(function (s) {
+        return Promise.all([topRows('monthly', 20), topRows('alltime', 20),
+          dbList('/leaderboard_history'), dbList('/leaderboard_distributions')]).then(function (r) {
+          ok(res, { month: currentMonthStr(), leaderboard: s.leaderboard || {},
+            total_prize: num((s.leaderboard || {}).total_prize, 0),
+            prizes: ((s.leaderboard || {}).prizes) || [],
+            monthly: r[0], alltime: r[1], history: r[2], distributions: r[3] });
+        });
+      });
+    });
+  },
+  /* POST /admin/leaderboard.php {action: distribute|reset}
+   * distribute: credit the CURRENT month's top-10 per the configured prizes.
+   * Idempotent: a /leaderboard_distributions/{month} record blocks a re-run.
+   * reset: force the lazy monthly reset now (archive + zero monthly_won). */
+  'POST /admin/leaderboard.php': function (req, res, body) {
+    return requireAdmin(req, res, 'settings').then(function (a) {
+      if (!a) { return; }
+      var action = String(body.action || '');
+      if (action === 'reset') {
+        return maybeResetMonthly().then(function (r) {
+          audit('admin.leaderboard_reset', a.id, 'monthly reset -> ' + r.month);
+          ok(res, { message: r.reset ? 'Monthly leaderboard reset and archived' : 'Already current month, nothing to reset', reset: r });
+        });
+      }
+      if (action !== 'distribute') { return errJson(res, 400, 'Unknown action (distribute|reset)'); }
+      var month = currentMonthStr();
+      return dbGet('/leaderboard_distributions/' + month).then(function (done) {
+        if (done) { return errJson(res, 400, 'Monthly prizes for ' + month + ' were already distributed'); }
+        return getSettings().then(function (s) {
+          var prizes = ((s.leaderboard || {}).prizes) || [];
+          return topRows('monthly', 10).then(function (rows) {
+            var paid = rows.filter(function (r) { return num(prizes[r.rank - 1], 0) > 0 && num(r.score, 0) > 0; });
+            var credits = paid.map(function (r) {
+              var prize = num(prizes[r.rank - 1], 0);
+              return applyWallet(r.user_id, function (w) {
+                w.balance += prize; w.amountwon += prize;
+                return { type: 'leaderboard_prize', amount: prize,
+                  note: 'Leaderboard prize rank ' + r.rank + ' (' + month + ')' };
+              }, { type: 'leaderboard_prize', reference: 'lb-' + month + '-r' + r.rank });
+            });
+            return Promise.all(credits).then(function () {
+              var winners = paid.map(function (r) {
+                return { user_id: r.user_id, username: r.username, rank: r.rank,
+                  amount_won: num(r.score, 0), prize: num(prizes[r.rank - 1], 0), month: month };
+              });
+              var dist = { month: month, total_prize: num((s.leaderboard || {}).total_prize, 0),
+                winners: winners, distributed_by: a.username, distributed_at: iso() };
+              return dbPut('/leaderboard_distributions/' + month, dist).then(function () {
+                return dbPut('/leaderboard_history/' + month, {
+                  month: month, total_prize: dist.total_prize, winners: winners,
+                  archived_at: iso(), distributed: true }).then(function () {
+                  audit('admin.leaderboard_distribute', a.id,
+                    'distributed ' + month + ' prizes to ' + winners.length + ' winners');
+                  ok(res, { message: 'Monthly prizes distributed to ' + winners.length + ' winners',
+                    distribution: dist });
+                });
+              });
+            });
+          });
+        });
       });
     });
   }
