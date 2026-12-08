@@ -23,6 +23,34 @@ var API_KEY = process.env.KBD_API_KEY || '';
 // cert) signs HMAC with a DIFFERENT static apiKey than the .managed app.
 // When KBD_API_KEY_2 is set, HMAC + API-Key header accept EITHER key.
 var API_KEY2 = process.env.KBD_API_KEY_2 || '';
+// v3.0 app AES key (KBD_V3_AES_KEY): the older v3.0 app's decrypt() is a REAL
+// AES-128-ECB decrypt (Cipher.getInstance("AES")) that returns NULL on any
+// failure, so its wallet/withdraw `data` MUST be Base64(AES(JSON)) or the app
+// shows "Error parsing wallet data" + a NullPointerException and can crash.
+// The .managed app's decrypt() is a literal no-op (returns the input), so
+// it needs plain JSON. One endpoint serves both apps, so the server picks
+// the format from the session's `app` marker (see verifyHmac/issueTokens).
+// The key is the v3.0 app's own embedded obfuscation key (already inside the
+// distributed APK); it is read from an env var so it never sits in the repo.
+var V3_AES_KEY = process.env.KBD_V3_AES_KEY || '';
+function aesEncryptV3(plaintext) {
+  if (!V3_AES_KEY) { return null; }
+  try {
+    var cipher = crypto.createCipheriv('aes-128-ecb', Buffer.from(V3_AES_KEY, 'utf8'), null);
+    return Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]).toString('base64');
+  } catch (e) { return null; }
+}
+/* Format a decrypt-sensitive `data` payload for the calling app:
+ * v3.0 -> Base64(AES-128-ECB(JSON)); anything else -> plain JSON string. */
+function dataForApp(obj, app) {
+  var json = JSON.stringify(obj);
+  if (app === 'v3') {
+    var enc = aesEncryptV3(json);
+    if (enc) { return enc; }
+  }
+  return json;
+}
+function walletDataFor(u, app) { return dataForApp(walletOf(u), app); }
 var MASTER_USER = process.env.MASTER_ADMIN_USER || '';
 var MASTER_PASS = process.env.MASTER_ADMIN_PASS || '';
 var DEV_OTP = process.env.KBD_DEV_OTP === '1'; // include reset OTP in response (testing only)
@@ -183,7 +211,11 @@ function verifyHmac(req, path, rawBody) {
     var expect = hmacSign(path + ts + (rawBody || ''), keys[i]);
     var b = Buffer.from(expect, 'utf8');
     if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
-      return { ok: true };
+      // Key 0 (KBD_API_KEY) is the .managed app; key 1 (KBD_API_KEY_2) is
+      // the older v3.0 app. Callers use `app` to mark new sessions so
+      // decrypt-sensitive responses (wallet/withdraw `data`) are formatted
+      // for the right app (see dataForApp).
+      return { ok: true, app: (i === 0 ? 'managed' : 'v3') };
     }
   }
   return { ok: false, reason: 'bad signature' };
@@ -234,13 +266,15 @@ function findUserByEmail(email) {
 }
 function saveUser(u) { return dbPut('/users/' + u.id, u); }
 
-function issueTokens(user, deviceId) {
+function issueTokens(user, deviceId, app) {
   var access = randToken(), refresh = randToken();
   var at = nowMs() + 24 * 3600 * 1000, rt = nowMs() + 30 * 24 * 3600 * 1000;
   var p1 = dbPut('/sessions/' + access, { token: access, type: 'access',
-    user_id: user.id, device_id: deviceId || '', expires_at: at, created_at: iso() });
+    user_id: user.id, device_id: deviceId || '', app: app || '',
+    expires_at: at, created_at: iso() });
   var p2 = dbPut('/sessions/' + refresh, { token: refresh, type: 'refresh',
-    user_id: user.id, device_id: deviceId || '', expires_at: rt, created_at: iso() });
+    user_id: user.id, device_id: deviceId || '', app: app || '',
+    expires_at: rt, created_at: iso() });
   return Promise.all([p1, p2]).then(function () {
     return { access_token: access, refresh_token: refresh };
   });
@@ -254,6 +288,7 @@ function authUser(req) {
     if (s.expires_at && s.expires_at < nowMs()) { return null; }
     return findUserById(s.user_id).then(function (u) {
       if (!u || u.status === 'banned' || u.status === 'suspended') { return null; }
+      u._app = s.app || ''; /* transient: which app this session belongs to */
       return u;
     });
   });
@@ -421,7 +456,7 @@ var userHandlers = {
       if (u.status === 'suspended') { return errJson(res, 403, 'Your account is suspended.'); }
       u.last_login_time = iso();
       return saveUser(u).then(function () {
-        return issueTokens(u, body.device_id).then(function (t) {
+        return issueTokens(u, body.device_id, v.app).then(function (t) {
           audit('auth.login', u.id, 'login device=' + (body.device_id || ''));
           ok(res, { access_token: t.access_token, refresh_token: t.refresh_token,
             device_id: body.device_id || '', token: t.access_token,
@@ -448,7 +483,7 @@ var userHandlers = {
         if (!u) { return errJson(res, 401, 'Failed to refresh session. Please login again.'); }
         if (u.status === 'banned') { return errJson(res, 403, 'Your account has been banned.'); }
         return dbDelete('/sessions/' + safeKey(rt)).then(function () {
-          return issueTokens(u, body.device_id || s.device_id).then(function (t) {
+          return issueTokens(u, body.device_id || s.device_id, v.app).then(function (t) {
             ok(res, { access_token: t.access_token, refresh_token: t.refresh_token,
               device_id: body.device_id || s.device_id || '', token: t.access_token,
               username: u.username, message: 'Session refreshed successfully' });
@@ -811,11 +846,29 @@ var userHandlers = {
     return resultsFor(String(body.matchno || ''), res);
   },
 
-  /* GET /get_total_match_count.php */
+  /* GET /get_total_match_count.php
+   * The User app (BOTH apps — same x4/l code) reads ONLY:
+   *   response.has("status") -> response.getJSONObject("matches") ->
+   *   for each key in {freefire, freefirecs, pubg, pubgtdm, efootball,
+   *   tournament}: matches.getInt(key) -> "<N> matches found".
+   * A response WITHOUT top-level "status" falls into the fallback branch
+   * and shows "Match count unavailable" (seen on device 2026-12-08). The
+   * flat total fields are kept for the Admin/other readers. Gametype is
+   * normalised (lowercase, spaces removed) so "Free Fire" counts as
+   * freefire. */
   'GET /get_total_match_count.php': function (req, res) {
     return dbList('/matches').then(function (all) {
       var live = all.filter(function (m) { return m.status === 'live'; }).length;
-      ok(res, { total_match_count: all.length, total: all.length, live: live });
+      function count(gt) {
+        return all.filter(function (m) {
+          return String(m.gametype || '').toLowerCase().replace(/\s+/g, '') === gt;
+        }).length;
+      }
+      ok(res, { status: 'success',
+        matches: { freefire: count('freefire'), freefirecs: count('freefirecs'),
+          pubg: count('pubg'), pubgtdm: count('pubgtdm'),
+          efootball: count('efootball'), tournament: count('tournament') },
+        total_match_count: all.length, total: all.length, live: live });
     });
   },
 
@@ -867,20 +920,23 @@ var userHandlers = {
   /* GET/POST /get_wallet_balance.php — Bearer.
    * The User app does getString("data") then StringEncryptionUtil.decrypt
    * then new JSONObject: `data` MUST be a JSON STRING (not an object),
-   * and user_id must be numeric (getInt). decrypt() returns a plaintext
-   * JSON string unchanged (it throws on non-Base64 input and the catch
-   * returns the input), so a plain JSON string parses correctly in both
-   * apps (.managed decrypt is a literal no-op). */
+   * and user_id must be numeric (getInt). The two apps decrypt differently:
+   * .managed decrypt() is a literal no-op (plain JSON works), but the v3.0
+   * app's decrypt() is a real AES-128-ECB decrypt that returns NULL on any
+   * failure — a plain JSON string makes it throw a NullPointerException in
+   * new JSONObject(null) ("Error parsing wallet data" + crash). So the
+   * format is chosen per session app via walletDataFor (v3.0 gets
+   * Base64(AES(JSON)), .managed gets plain JSON). */
   'GET /get_wallet_balance.php': function (req, res) {
     return requireAuth(req, res).then(function (u) {
       if (!u) { return; }
-      ok(res, { data: JSON.stringify(walletOf(u)) });
+      ok(res, { data: walletDataFor(u, u._app) });
     });
   },
   'POST /get_wallet_balance.php': function (req, res) {
     return requireAuth(req, res).then(function (u) {
       if (!u) { return; }
-      ok(res, { data: JSON.stringify(walletOf(u)) });
+      ok(res, { data: walletDataFor(u, u._app) });
     });
   },
 
@@ -1047,13 +1103,15 @@ var userHandlers = {
               audit('withdraw.request', u.id, 'withdraw ' + amount + ' via ' + method);
               /* MyWithdraw$b on success does getString("data") then
                * decrypt() then parses {user_id:int, txnid, amount:int}.
-               * `data` MUST be a JSON STRING (decrypt returns plaintext
-               * JSON unchanged; .managed decrypt is a no-op). user_id
-               * must be numeric (getInt). Without `data` the app shows
-               * "Parsing Error" even though the withdrawal was created. */
+               * `data` MUST be a JSON STRING, user_id must be numeric
+               * (getInt). Without `data` the app shows "Parsing Error"
+               * even though the withdrawal was created. The format is
+               * per session app (dataForApp): v3.0's decrypt() is a real
+               * AES decrypt returning null on failure, so it needs
+               * Base64(AES(JSON)); .managed decrypt is a no-op (plain JSON). */
               var result = { message: 'Withdraw request submitted', withdraw_id: wid,
                 id: wid, amount: amount, status: 'pending',
-                data: JSON.stringify({ user_id: numId(u.id), txnid: wid, amount: amount }) };
+                data: dataForApp({ user_id: numId(u.id), txnid: wid, amount: amount }, u._app) };
               return idemStore(idemKey, result).then(function () { ok(res, result); });
             });
           });
