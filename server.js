@@ -3,7 +3,7 @@
  * Storage: Firebase Realtime Database REST (as-anamul project), subtree
  * adwatch/cfg/kbd/. No secret is stored in code or in RTDB.
  * Env vars: KBD_API_KEY, KBD_API_KEY_2 (second app key), MASTER_ADMIN_USER, MASTER_ADMIN_PASS, PORT.
- * Email (password-reset OTP): GMAIL_USER, GMAIL_APP_PASSWORD, GMAIL_SENDER_EMAIL, GMAIL_SENDER_NAME, GMAIL_SMTP_HOST, GMAIL_SMTP_PORT.
+ * Email (password-reset OTP): GMAIL_USER, GMAIL_APP_PASSWORD, GMAIL_SENDER_EMAIL, GMAIL_SENDER_NAME, GMAIL_SMTP_HOST, GMAIL_SMTP_PORT, GMAIL_SMTP_FALLBACK_PORT.
  *
  * HMAC (verified from smali LoginPage.D0 / y4/Q.h):
  *   signature = Base64(HMAC-SHA256(apiKey, endpointPath + timestampMillis + rawJsonBody))
@@ -69,6 +69,15 @@ var DEV_OTP = process.env.KBD_DEV_OTP === '1'; // include reset OTP in response 
  *   GMAIL_SENDER_NAME — default 'KBD Esports'.
  *   GMAIL_SMTP_HOST / GMAIL_SMTP_PORT — overrides for tests only;
  *     defaults smtp.gmail.com / 587.
+ *   GMAIL_SMTP_FALLBACK_PORT — tests only; the port retried with
+ *     implicit TLS when the port-587 connect itself fails. Default 465.
+ * Connect failure: Render logs showed the 587 connect failing as a bare
+ * 'socket error' with no code — so the log now records the Node error
+ * code (ECONNREFUSED / ENOTFOUND / ETIMEDOUT / ...) and host:port, and
+ * a connect-stage failure retries ONCE on port 465 with implicit TLS
+ * (SMTPS). Render also sets SMTP_HOST / SMTP_PORT / SMTP_SECURE, but
+ * this code does not read them; the effective target is always
+ * GMAIL_SMTP_HOST:GMAIL_SMTP_PORT (defaults smtp.gmail.com:587).
  *   GMAIL_SMTP_NO_TLS — tests only: '1' skips STARTTLS and talks plain
  *     SMTP to the stub. NEVER set in production.
  *   GMAIL_SMTP_TLS_INSECURE — tests only: '1' accepts the stub's
@@ -90,6 +99,7 @@ var GMAIL_SENDER_EMAIL = process.env.GMAIL_SENDER_EMAIL || GMAIL_USER;
 var GMAIL_SENDER_NAME = process.env.GMAIL_SENDER_NAME || 'KBD Esports';
 var GMAIL_SMTP_HOST = process.env.GMAIL_SMTP_HOST || 'smtp.gmail.com';
 var GMAIL_SMTP_PORT = parseInt(process.env.GMAIL_SMTP_PORT || '587', 10);
+var GMAIL_SMTP_FALLBACK_PORT = parseInt(process.env.GMAIL_SMTP_FALLBACK_PORT || '465', 10);
 var GMAIL_SMTP_NO_TLS = process.env.GMAIL_SMTP_NO_TLS === '1';
 var GMAIL_SMTP_TLS_INSECURE = process.env.GMAIL_SMTP_TLS_INSECURE === '1';
 
@@ -143,146 +153,200 @@ function buildOtpMessage(to, otp) {
 }
 /* One SMTP send: EHLO -> STARTTLS -> EHLO -> AUTH LOGIN -> MAIL FROM ->
  * RCPT TO -> DATA -> QUIT. Resolves on the 250 after DATA; any failure
- * (connect, greeting, TLS, auth, recipient, DATA) rejects with
- * EMAIL_SEND_FAILED. Every failure also logs one console.error
- * '[smtp] send failed ...' line (stage + SMTP code + server message) so
- * the real Gmail error is visible in Render logs. Credentials are never
- * logged or put in errors. */
+ * rejects with EMAIL_SEND_FAILED. Every failure also logs one
+ * console.error '[smtp] send failed ...' line (stage + host + port +
+ * SMTP code + server message, and the Node error code when the socket
+ * itself errors) so the real Gmail error is visible in Render logs.
+ * If the TCP connect to port 587 itself fails, the send is retried ONCE
+ * on port 465 with implicit TLS (SMTPS, no STARTTLS step); only a
+ * connect-stage failure retries. Credentials are never logged or put
+ * in errors. */
 function smtpSendMail(from, to, data) {
-  return new Promise(function (resolve, reject) {
-    var settled = false;
-    var sock = null;
-    var buf = '';
-    var pending = [];
-    var replyLines = [];
-    /* Diagnosis for the real Gmail send: the stage we were in when the
-     * failure happened, and the last SMTP reply (code + server text).
-     * Render logs show nothing today because nothing logs the mailer
-     * error — every failure path below goes through fail(), which logs
-     * one [smtp] line. NEVER log credentials or the OTP: only the
-     * server's reply text is logged, never anything we sent (the AUTH
-     * payloads are base64 credentials). */
-    var stage = 'connect';
-    var lastReply = null;
-    function logSmtpFailure(msg) {
-      var rep = lastReply ? (lastReply.code + ' ' + lastReply.text) : '-';
-      console.error('[smtp] send failed stage=' + stage + ' reply=' +
-        String(rep).replace(/[\r\n]+/g, ' | ').slice(0, 300) + ' error=' + msg);
-    }
-    function settle(fn, arg) {
-      if (settled) { return; }
-      settled = true;
-      clearTimeout(timer);
-      try { if (sock) { sock.destroy(); } } catch (e) {}
-      fn(arg);
-    }
-    function fail(msg) {
-      logSmtpFailure(msg);
-      var err = new Error(msg);
-      err.code = 'EMAIL_SEND_FAILED';
-      settle(reject, err);
-    }
-    var timer = setTimeout(function () { fail('smtp timeout'); }, 15000);
-    function onLine(line) {
-      replyLines.push(line);
-      var m = /^(\d{3})([ -])/.exec(line);
-      if (!m || m[2] === '-') { return; } /* multi-line reply, keep waiting */
-      var code = parseInt(m[1], 10);
-      var text = replyLines.join('\n');
-      replyLines = [];
-      lastReply = { code: code, text: text };
-      var w = pending.shift();
-      if (w) { w({ code: code, text: text }); }
-    }
-    function onSockData(chunk) {
-      buf += chunk;
-      var i;
-      while ((i = buf.indexOf('\r\n')) !== -1) {
-        onLine(buf.slice(0, i));
-        buf = buf.slice(i + 2);
+  /* One send attempt against one host:port. implicitTls = SMTPS (port
+   * 465): TLS from the first byte, then EHLO -> AUTH LOGIN -> MAIL FROM
+   * -> RCPT TO -> DATA -> QUIT, with no STARTTLS step. Otherwise plain
+   * connect, then EHLO -> STARTTLS -> EHLO -> ... as before. Resolves
+   * on the 250 after DATA; any failure rejects with EMAIL_SEND_FAILED
+   * and logs one '[smtp] send failed ...' line (stage + host + port +
+   * SMTP code + server message, and the Node error code when the socket
+   * itself errors) so the real Gmail error is visible in Render logs.
+   * Credentials are never logged or put in errors. */
+  function tryOnce(attempt) {
+    return new Promise(function (resolve, reject) {
+      var settled = false;
+      var sock = null;
+      var buf = '';
+      var pending = [];
+      var replyLines = [];
+      /* Diagnosis for the real Gmail send: the stage we were in when the
+       * failure happened, and the last SMTP reply (code + server text).
+       * Render logs show nothing today because nothing logs the mailer
+       * error — every failure path below goes through fail(), which logs
+       * one [smtp] line. NEVER log credentials or the OTP: only the
+       * server's reply text is logged, never anything we sent (the AUTH
+       * payloads are base64 credentials). */
+      var stage = 'connect';
+      var lastReply = null;
+      var host = attempt.host;
+      var port = attempt.port;
+      function logSmtpFailure(msg) {
+        var rep = lastReply ? (lastReply.code + ' ' + lastReply.text) : '-';
+        console.error('[smtp] send failed stage=' + stage + ' host=' + host +
+          ' port=' + port + ' reply=' +
+          String(rep).replace(/[\r\n]+/g, ' | ').slice(0, 300) + ' error=' + msg);
       }
-    }
-    function attach(s) {
-      s.setEncoding('utf8');
-      s.on('data', onSockData);
-      s.on('error', function (e) {
-        fail('smtp error: ' + (e && e.message ? e.message : 'socket error'));
-      });
-      s.on('close', function () {
-        if (!settled) { fail('smtp connection closed'); }
-      });
-    }
-    function readReply() {
-      return new Promise(function (res) { pending.push(res); });
-    }
-    function writeLine(s) { sock.write(s + '\r\n'); }
-    function expect(code, what) {
-      return function (r) {
-        stage = what;
-        if (r.code !== code) {
-          /* Include the server's message text in the error so the Render
-           * log line shows WHY Gmail refused (e.g. 535 BadCredentials);
-           * the text is the server's reply only, never a credential. */
-          throw new Error('smtp ' + what + ' failed: ' + r.code + ' ' +
-            String(r.text).replace(/[\r\n]+/g, ' | ').slice(0, 300));
+      function settle(fn, arg) {
+        if (settled) { return; }
+        settled = true;
+        clearTimeout(timer);
+        try { if (sock) { sock.destroy(); } } catch (e) {}
+        fn(arg);
+      }
+      function fail(msg, isConnect) {
+        logSmtpFailure(msg);
+        var err = new Error(msg);
+        err.code = 'EMAIL_SEND_FAILED';
+        err.connectFailed = !!isConnect;
+        settle(reject, err);
+      }
+      var timer = setTimeout(function () { fail('smtp timeout', stage === 'connect'); }, 15000);
+      function onLine(line) {
+        replyLines.push(line);
+        var m = /^(\d{3})([ -])/.exec(line);
+        if (!m || m[2] === '-') { return; } /* multi-line reply, keep waiting */
+        var code = parseInt(m[1], 10);
+        var text = replyLines.join('\n');
+        replyLines = [];
+        lastReply = { code: code, text: text };
+        var w = pending.shift();
+        if (w) { w({ code: code, text: text }); }
+      }
+      function onSockData(chunk) {
+        buf += chunk;
+        var i;
+        while ((i = buf.indexOf('\r\n')) !== -1) {
+          onLine(buf.slice(0, i));
+          buf = buf.slice(i + 2);
         }
-        return r;
-      };
-    }
-    sock = net.connect(GMAIL_SMTP_PORT, GMAIL_SMTP_HOST);
-    attach(sock);
-    readReply().then(expect(220, 'greeting')).then(function () {
-      writeLine('EHLO kbd-esports-backend');
-      return readReply().then(expect(250, 'EHLO'));
-    }).then(function () {
-      if (GMAIL_SMTP_NO_TLS) { return; }
-      writeLine('STARTTLS');
-      return readReply().then(expect(220, 'STARTTLS')).then(function () {
-        return new Promise(function (res, rej) {
-          var t = tls.connect({ socket: sock, servername: GMAIL_SMTP_HOST,
-            rejectUnauthorized: !GMAIL_SMTP_TLS_INSECURE }, function () {
-            sock.removeListener('data', onSockData);
-            sock = t;
-            attach(t);
-            res();
-          });
-          t.on('error', function (e) {
-            rej(new Error('smtp TLS error: ' + (e && e.message ? e.message : 'tls error')));
-          });
+      }
+      function attach(s) {
+        s.setEncoding('utf8');
+        s.on('data', onSockData);
+        s.on('error', function (e) {
+          /* Log the Node error code (ECONNREFUSED / ENOTFOUND / ETIMEDOUT
+           * / EACCES ...) plus its message, so the Render log shows
+           * WHETHER the connect failed on DNS, refusal, timeout or
+           * egress — not just a bare 'socket error'. Only a failure
+           * while stage is still 'connect' can trigger the 465 retry. */
+          var code = e && e.code ? String(e.code) : '';
+          var msg = e && e.message ? String(e.message) : 'socket error';
+          fail(code ? code + ': ' + msg : msg, stage === 'connect');
         });
-      });
-    }).then(function () {
-      writeLine('EHLO kbd-esports-backend');
-      return readReply().then(expect(250, 'EHLO'));
-    }).then(function () {
-      writeLine('AUTH LOGIN');
-      return readReply().then(expect(334, 'AUTH LOGIN'));
-    }).then(function () {
-      writeLine(b64utf8(GMAIL_USER));
-      return readReply().then(expect(334, 'AUTH username'));
-    }).then(function () {
-      writeLine(b64utf8(GMAIL_APP_PASSWORD));
-      return readReply().then(expect(235, 'AUTH password'));
-    }).then(function () {
-      writeLine('MAIL FROM:<' + from + '>');
-      return readReply().then(expect(250, 'MAIL FROM'));
-    }).then(function () {
-      writeLine('RCPT TO:<' + to + '>');
-      return readReply().then(expect(250, 'RCPT TO'));
-    }).then(function () {
-      writeLine('DATA');
-      return readReply().then(expect(354, 'DATA'));
-    }).then(function () {
-      stage = 'DATA send';
-      sock.write(data + '\r\n.\r\n');
-      return readReply().then(expect(250, 'DATA send'));
-    }).then(function () {
-      try { writeLine('QUIT'); sock.end(); } catch (e) {}
-      settle(resolve);
-    }).catch(function (e) {
-      if (e && e.code === 'EMAIL_SEND_FAILED') { settle(reject, e); return; }
-      fail('email send failed: ' + (e && e.message ? e.message : 'smtp error'));
+        s.on('close', function () {
+          if (!settled) { fail('smtp connection closed', stage === 'connect'); }
+        });
+      }
+      function readReply() {
+        return new Promise(function (res) { pending.push(res); });
+      }
+      function writeLine(s) { sock.write(s + '\r\n'); }
+      function expect(code, what) {
+        return function (r) {
+          stage = what;
+          if (r.code !== code) {
+            /* Include the server's message text in the error so the Render
+             * log line shows WHY Gmail refused (e.g. 535 BadCredentials);
+             * the text is the server's reply only, never a credential. */
+            throw new Error('smtp ' + what + ' failed: ' + r.code + ' ' +
+              String(r.text).replace(/[\r\n]+/g, ' | ').slice(0, 300));
+          }
+          return r;
+        };
+      }
+      function afterConnect() {
+        readReply().then(expect(220, 'greeting')).then(function () {
+          writeLine('EHLO kbd-esports-backend');
+          return readReply().then(expect(250, 'EHLO'));
+        }).then(function () {
+          if (attempt.implicitTls || GMAIL_SMTP_NO_TLS) { return; }
+          writeLine('STARTTLS');
+          return readReply().then(expect(220, 'STARTTLS')).then(function () {
+            return new Promise(function (res, rej) {
+              var t = tls.connect({ socket: sock, servername: host,
+                rejectUnauthorized: !GMAIL_SMTP_TLS_INSECURE }, function () {
+                sock.removeListener('data', onSockData);
+                sock = t;
+                attach(t);
+                res();
+              });
+              t.on('error', function (e) {
+                rej(new Error('smtp TLS error: ' + (e && e.message ? e.message : 'tls error')));
+              });
+            });
+          });
+        }).then(function () {
+          writeLine('EHLO kbd-esports-backend');
+          return readReply().then(expect(250, 'EHLO'));
+        }).then(function () {
+          writeLine('AUTH LOGIN');
+          return readReply().then(expect(334, 'AUTH LOGIN'));
+        }).then(function () {
+          writeLine(b64utf8(GMAIL_USER));
+          return readReply().then(expect(334, 'AUTH username'));
+        }).then(function () {
+          writeLine(b64utf8(GMAIL_APP_PASSWORD));
+          return readReply().then(expect(235, 'AUTH password'));
+        }).then(function () {
+          writeLine('MAIL FROM:<' + from + '>');
+          return readReply().then(expect(250, 'MAIL FROM'));
+        }).then(function () {
+          writeLine('RCPT TO:<' + to + '>');
+          return readReply().then(expect(250, 'RCPT TO'));
+        }).then(function () {
+          writeLine('DATA');
+          return readReply().then(expect(354, 'DATA'));
+        }).then(function () {
+          stage = 'DATA send';
+          sock.write(data + '\r\n.\r\n');
+          return readReply().then(expect(250, 'DATA send'));
+        }).then(function () {
+          try { writeLine('QUIT'); sock.end(); } catch (e) {}
+          settle(resolve);
+        }).catch(function (e) {
+          if (e && e.code === 'EMAIL_SEND_FAILED') { settle(reject, e); return; }
+          fail('email send failed: ' + (e && e.message ? e.message : 'smtp error'));
+        });
+      }
+      if (attempt.implicitTls) {
+        /* SMTPS: TLS from the first byte; the greeting arrives over the
+         * encrypted socket, and there is no STARTTLS step. */
+        console.log('[smtp] connect ' + host + ':' + port + ' (fallback) implicit TLS');
+        sock = tls.connect({ host: host, port: port, servername: host,
+          rejectUnauthorized: !GMAIL_SMTP_TLS_INSECURE }, function () {
+          afterConnect();
+        });
+        attach(sock);
+      } else {
+        console.log('[smtp] connect ' + host + ':' + port + ' STARTTLS');
+        sock = net.connect(port, host);
+        attach(sock);
+        afterConnect();
+      }
     });
+  }
+  /* Primary: smtp.gmail.com:587 with STARTTLS. If the TCP connect itself
+   * fails (DNS / refused / timeout / egress-blocked — the failure Render
+   * logs today as a bare 'socket error'), retry ONCE on port 465 with
+   * implicit TLS. Only a connect-stage failure retries; an auth,
+   * recipient or DATA rejection fails at once, and if 465 also fails
+   * its error is logged the same way and the 502 is returned as before. */
+  return tryOnce({ host: GMAIL_SMTP_HOST, port: GMAIL_SMTP_PORT,
+    implicitTls: false }).catch(function (e) {
+    if (e && e.connectFailed) {
+      return tryOnce({ host: GMAIL_SMTP_HOST, port: GMAIL_SMTP_FALLBACK_PORT,
+        implicitTls: true, fallback: true });
+    }
+    throw e;
   });
 }
 function sendOtpEmail(to, otp) {
@@ -3246,3 +3310,4 @@ server.listen(PORT, function () {
     console.error('[boot] seed error:', e.message);
   });
 });
+

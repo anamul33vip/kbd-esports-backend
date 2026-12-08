@@ -73,7 +73,9 @@ refresh call sites (`/auth_login.php`, `/auth_refresh.php`).
 5. **Password reset sends the OTP by Gmail SMTP.** The OTP is generated
    and stored server-side and emailed via smtp.gmail.com:587 (STARTTLS,
    AUTH LOGIN) from the user's own Gmail with a Gmail App Password
-   (`GMAIL_USER` + `GMAIL_APP_PASSWORD`, Render env only). It is returned in
+   (`GMAIL_USER` + `GMAIL_APP_PASSWORD`, Render env only), with a
+   one-time retry on port 465 with implicit TLS if the 587 TCP connect
+   itself fails (see the dated note at the end of this file). It is returned in
    the response ONLY when `KBD_DEV_OTP=1`. The multi-step shape
    (`action: send_otp | verify_otp | reset_password`) is assumed; the
    server also infers the step from the fields present. (Mailjet was the
@@ -552,3 +554,44 @@ made a blank dialog with only an Okay button.
   delivery to a live inbox is NOT yet verified — after the env vars +
   deploy, send one real OTP and confirm it arrives before telling users
   it works.
+
+## 2026-12-08 18:58 — Gmail SMTP: connect-stage logging + one-time 465 fallback
+
+- WHY: the live send_otp failed with 502 EMAIL_SEND_FAILED and the Render
+  log showed only `[smtp] send failed stage=connect reply=- error=smtp
+  error: socket error` — the TCP connect to smtp.gmail.com:587 never
+  established, with no Node error code, so DNS vs refused vs timeout vs
+  egress-blocked could not be told apart. The App Password was NOT the
+  problem (auth is never reached when connect fails).
+- FIX (server.js, `smtpSendMail`): the socket-error path now logs the Node
+  error code and message, e.g.
+  `[smtp] send failed stage=connect host=smtp.gmail.com port=587 reply=-
+  error=ECONNREFUSED: connect ECONNREFUSED 142.250.x.x:587`, and every
+  connect attempt is logged (`[smtp] connect smtp.gmail.com:587 STARTTLS`).
+  A connect-stage failure (error/close/timeout while stage is still
+  'connect') retries ONCE on port 465 with implicit TLS (SMTPS — TLS from
+  the first byte, then EHLO/AUTH/MAIL/RCPT/DATA, no STARTTLS step), logged
+  as `[smtp] connect smtp.gmail.com:465 (fallback) implicit TLS`. Only a
+  connect-stage failure retries; auth/recipient/DATA rejections fail at
+  once, and if 465 also fails its error is logged the same way and the
+  502 EMAIL_SEND_FAILED is returned as before. New env
+  `GMAIL_SMTP_FALLBACK_PORT` (tests only, default 465). Zero new deps;
+  OTP flow, Bengali subject/body, 502 behaviour and the whitespace-strip
+  on GMAIL_APP_PASSWORD are unchanged.
+- HOST/PORT CONFIRMED: the code reads ONLY `GMAIL_SMTP_HOST` (default
+  smtp.gmail.com) and `GMAIL_SMTP_PORT` (default 587). Render's
+  SMTP_HOST / SMTP_PORT / SMTP_SECURE env vars are NOT read by server.js
+  (they are inert); the effective target is smtp.gmail.com:587, and an
+  empty host value falls back to the default.
+- TESTED 2026-12-08 (test_gmail_smtp.js, local servers + stub SMTP with
+  real STARTTLS on 127.0.0.1:4003 and an implicit-TLS stub on
+  127.0.0.1:4005, live RTDB): 59/59 checks passed — the previous 40
+  (happy path, 550 provider failure, no credentials, unknown email, 535
+  AUTH failure + no credential leak) plus 19 new: primary port dead ->
+  fallback delivers the mail over implicit TLS (OTP matches the stored
+  OTP, session spoke EHLO/AUTH/MAIL/RCPT/DATA/QUIT with no STARTTLS,
+  log shows both connect attempts and ECONNREFUSED with host/port); both
+  ports dead -> 502 EMAIL_SEND_FAILED with both attempts logged and the
+  OTP row dropped. All test rows wiped afterwards — verified clean.
+  Real delivery to a live inbox is STILL not verified — after deploy,
+  send one real OTP and confirm it arrives before telling users it works.

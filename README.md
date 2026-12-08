@@ -29,7 +29,7 @@ needed — there are no dependencies.
 | `GMAIL_APP_PASSWORD` | yes, for forgot-password email | Gmail App Password (Google Account → Security → 2-Step Verification → App passwords). **NOT the account password.** Without it (or `GMAIL_USER`), `send_otp` answers 502 `EMAIL_NOT_CONFIGURED` instead of pretending the email was sent. Never commit it. |
 | `GMAIL_SENDER_EMAIL` | no (default `GMAIL_USER`) | From address on the OTP email. Must be the Gmail account itself or an address it may send as. |
 | `GMAIL_SENDER_NAME` | no (default `KBD Esports`) | Display name on the OTP email. |
-| `GMAIL_SMTP_HOST` / `GMAIL_SMTP_PORT` | no (defaults `smtp.gmail.com` / `587`) | SMTP overrides. Tests only. |
+| `GMAIL_SMTP_HOST` / `GMAIL_SMTP_PORT` / `GMAIL_SMTP_FALLBACK_PORT` | no (defaults `smtp.gmail.com` / `587` / `465`) | SMTP overrides. Tests only. The fallback port is retried once with implicit TLS if the 587 connect itself fails. |
 | `GMAIL_SMTP_NO_TLS` / `GMAIL_SMTP_TLS_INSECURE` | no | Tests only — skip STARTTLS / accept a self-signed cert. **Never set in production.** |
 | `MAILJET_API_KEY` / `MAILJET_SECRET_KEY` / `MAILJET_SENDER_EMAIL` / `MAILJET_SENDER_NAME` / `MAILJET_API_URL` | — | **ABANDONED 2026-12-08** — Mailjet suspended sending on the account (API error mj-0001); see ASSUMPTIONS.md. These vars are no longer read. |
 | `BREVO_API_KEY` / `BREVO_SENDER_EMAIL` / `BREVO_SENDER_NAME` / `BREVO_API_URL` | — | **ABANDONED 2026-12-08** — Brevo's verification email never arrived; see ASSUMPTIONS.md. These vars are no longer read. |
