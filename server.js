@@ -1179,7 +1179,18 @@ var userHandlers = {
 
   /* GET /get_app_update.php — v1.2: honour the stored latest_version /
    * latest_code (Admin's Latest fields). Before v1.2 these were ignored
-   * and the app always saw latest == version. */
+   * and the app always saw latest == version.
+   * v1.2.1 FIX (2026-12-08): the older v3.0 app (com.limited.khelobangladesh)
+   * reads ONLY a nested "update_info" object {applink, changes, appversion,
+   * appmaintenance, message, timeanddate} and, when success==true but
+   * update_info is missing, returns WITHOUT proceeding — the splash screen
+   * stays stuck forever on "Checking for updates..." (60%). The flat fields
+   * below are for the .managed v3.0.1 app, which ignores update_info entirely
+   * (verified: no "update_info" string in its SplashScreen smali). So this
+   * response carries BOTH shapes. update_info.appversion is "3.0" (the v3.0
+   * app's own version) so it sees itself as up-to-date and proceeds; the
+   * stored latest (3.0.1) is the .managed app's version and must NOT be put
+   * here or the v3.0 app would show an update dialog with an empty link. */
   'GET /get_app_update.php': function (req, res) {
     return getSettings().then(function (s) {
       var a = s.app_update || {};
@@ -1190,7 +1201,10 @@ var userHandlers = {
         version_code: int(a.version_code, APP_CODE), latest_code: latestCode,
         changelogs: a.changelogs || '', link: a.link || '', url: a.link || '',
         date: a.date || '', force_update: !!a.force_update,
-        update_available: String(latestVer) !== APP_VERSION });
+        update_available: String(latestVer) !== APP_VERSION,
+        update_info: { applink: a.link || '', changes: a.changelogs || '',
+          appversion: '3.0', appmaintenance: !!s.maintenance,
+          message: '', timeanddate: a.date || '' } });
     });
   },
 
