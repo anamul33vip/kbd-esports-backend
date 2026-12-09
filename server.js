@@ -98,17 +98,21 @@ var EMAILUX_EXPERIENCE_ID = process.env.EMAILUX_EXPERIENCE_ID || 'kbd_esports_pa
 var EMAILUX_API_URL = process.env.EMAILUX_API_URL || 'https://render.emailux.com/v1/deliver';
 
 /* One EmailUX send: POST /v1/deliver, JSON body
- * {experienceId, channel:'email', channelData:{toEmail, fromEmail,
- * fromEmailName}, data:{otp}}, headers 'x-api-key: <key>' and
- * 'x-provider: smtp'. The subject/body live in the Email Studio
- * template, so no subject/body is built here. Resolves on HTTP 2xx
- * (EmailUX answers 200 with {"ok":true,"message":"..."}); anything
- * else rejects with EMAIL_SEND_FAILED and logs one console.error
- * '[emailux] send failed status=<http status> reply=<API response
- * text>' line so the real API error is visible in Render logs. The API
- * key and the OTP are never logged or put in errors: the log line is
- * built from the API's response text only (truncated to 300 chars),
- * never from the request body. */
+ * {experience_id, channel_data:{to_email, from_email,
+ * from_email_name}, data:{otp}}, headers 'x-api-key: <key>' and
+ * 'x-provider: smtp'. The raw HTTP API uses snake_case field names
+ * (the SDK's camelCase experienceId/channelData are converted by the
+ * SDK; the live OpenAPI spec at render.emailux.com/swagger.json
+ * requires experience_id, channel_data, data). The subject/body live
+ * in the Email Studio template, so no subject/body is built here.
+ * Resolves on HTTP 2xx (EmailUX answers 200 with
+ * {"ok":true,"message":"..."}); anything else rejects with
+ * EMAIL_SEND_FAILED and logs one console.error '[emailux] send failed
+ * status=<http status> reply=<API response text>' line so the real
+ * API error is visible in Render logs. The API key and the OTP are
+ * never logged or put in errors: the log line is built from the API's
+ * response text only (truncated to 300 chars), never from the request
+ * body. */
 function emailuxSend(to, otp) {
   return new Promise(function (resolve, reject) {
     var settled = false;
@@ -122,9 +126,8 @@ function emailuxSend(to, otp) {
       reject(err);
     }
     var body = JSON.stringify({
-      experienceId: EMAILUX_EXPERIENCE_ID,
-      channel: 'email',
-      channelData: { toEmail: to, fromEmail: EMAILUX_FROM, fromEmailName: EMAILUX_FROM_NAME },
+      experience_id: EMAILUX_EXPERIENCE_ID,
+      channel_data: { to_email: to, from_email: EMAILUX_FROM, from_email_name: EMAILUX_FROM_NAME },
       data: { otp: String(otp) }
     });
     var u;
