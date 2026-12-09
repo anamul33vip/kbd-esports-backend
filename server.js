@@ -1184,8 +1184,17 @@ var userHandlers = {
     });
   },
 
-  /* GET /get_my_matches.php — Bearer */
-  'GET /get_my_matches.php': function (req, res) {
+  /* GET /get_my_matches.php — Bearer. Paged (2026-12-09): the app's My
+   * Matches fragment scroll-loads ?page=1,2,3…&limit=10 and APPENDS every
+   * returned row to its list without clearing (x4/c.q). This endpoint
+   * used to ignore page/limit and return ALL matches on every page, so
+   * each scroll appended the same match again — one joined match showed
+   * 7-9 times (proven live 2026-12-09 14:23, Solo 933269). Now it slices
+   * like /get_matches.php: page 2+ returns [] once the data runs out,
+   * so the app appends nothing. No APK change needed. */
+  'GET /get_my_matches.php': function (req, res, body, raw, query) {
+    var page = Math.max(1, int((query || {}).page, 1));
+    var limit = Math.max(1, Math.min(100, int((query || {}).limit, 10)));
     return requireAuth(req, res).then(function (u) {
       if (!u) { return; }
       return dbList('/participations').then(function (all) {
@@ -1218,7 +1227,8 @@ var userHandlers = {
               mp.wonamount = num(wonByMatch[String(m.matchno)], 0);
               return mp;
             });
-            ok(res, { matches: out, total: out.length });
+            var slice = out.slice((page - 1) * limit, page * limit);
+            ok(res, { matches: slice, total: out.length, page: page, limit: limit });
           });
         });
       });
