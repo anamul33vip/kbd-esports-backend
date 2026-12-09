@@ -271,9 +271,13 @@ function errJson(res, code, msg, extra) {
   if (extra) { for (var k in extra) { body[k] = extra[k]; } }
   /* The KBD app's ForgetPassword handlers read "ok" (boolean) and "msg"
    * (string); without them the app shows "Unknown error occurred" even
-   * when the call succeeded. Mirror the canonical message into msg. */
+   * when the call succeeded. Mirror the canonical message into msg.
+   * v2.1.1: JoinActivity's error handler reads "message" the same way
+   * (optString("message", "Unknown error occurred")) — mirror it too,
+   * so every error shows the real reason instead of the generic toast. */
   if (body.ok === undefined) { body.ok = false; }
   if (body.msg === undefined) { body.msg = msg; }
+  if (body.message === undefined) { body.message = msg; }
   sendJson(res, code, body);
 }
 function sendJson(res, code, obj) {
@@ -655,6 +659,50 @@ function gametypeCode(m) {
   if (/valorant/.test(mt)) { return 6; }
   return 0;
 }
+/* v2.1.1 — match-time normalization.
+ * The User app's countdown (w4/m.smali) parses `date + " " + time` with
+ * SimpleDateFormat("yyyy-MM-dd hh:mm a", Locale.getDefault()) — a 12-hour
+ * clock WITH an AM/PM marker. The Admin form stores free text ("9",
+ * "9:00", "9.00", "18:30"), which throws ParseException and the list
+ * shows "Invalid Time" (verified live + Java simulation: "2026-12-10 9"
+ * and "2026-12-10 9:00" both fail; "2026-12-10 09:00 AM" parses to
+ * 2026-12-10 09:00 Dhaka under en_US and bn_BD locales).
+ * normTime12 accepts "9" / "9:00" / "9.00" / "18:30" / "09:00 AM" and
+ * emits "hh:mm AM|PM" ("09:00 AM", "06:30 PM"). normTimeAndDate does the
+ * same for "yyyy-MM-dd <time>". Unparseable input returns '' (callers
+ * keep the raw value instead of blanking it). Applied on write
+ * (createMatch + edit) AND on read (matchPublic), so old matches heal
+ * without a data migration. */
+function normTime12(t) {
+  var s = String(t || '').trim();
+  if (!s) { return ''; }
+  var m = s.match(/^(\d{1,2}):(\d{2})\s*([AaPp])\.?[Mm]\.?$/);
+  if (m) {
+    var h = parseInt(m[1], 10), mi = parseInt(m[2], 10);
+    if (h < 1 || h > 12 || mi > 59) { return ''; }
+    return (h < 10 ? '0' + h : '' + h) + ':' + (mi < 10 ? '0' + mi : '' + mi) +
+      ' ' + (m[3].toUpperCase() === 'A' ? 'AM' : 'PM');
+  }
+  m = s.match(/^(\d{1,2})(?:[:.](\d{2}))?$/);
+  if (m) {
+    var h24 = parseInt(m[1], 10), mi2 = m[2] ? parseInt(m[2], 10) : 0;
+    if (h24 > 23 || mi2 > 59) { return ''; }
+    var ap = h24 < 12 ? 'AM' : 'PM';
+    var h12 = h24 % 12; if (h12 === 0) { h12 = 12; }
+    return (h12 < 10 ? '0' + h12 : '' + h12) + ':' + (mi2 < 10 ? '0' + mi2 : '' + mi2) + ' ' + ap;
+  }
+  return '';
+}
+function normTimeAndDate(s) {
+  var str = String(s || '').trim();
+  if (!str) { return ''; }
+  var m = str.match(/^(\d{4}-\d{2}-\d{2})[ T]+(.+)$/);
+  if (m) {
+    var t = normTime12(m[2]);
+    if (t) { return m[1] + ' ' + t; }
+  }
+  return str;
+}
 function matchPublic(m, forAdmin) {
   /* Q0 (the User app's match model, used by BOTH the match list and the
    * results list) REQUIRES these fields with these exact types — its
@@ -683,7 +731,11 @@ function matchPublic(m, forAdmin) {
     entryfee: num(m.entryfee, 0), matchentryfee: num(m.entryfee, 0),
     winprize: num(m.winprize, 0), totalwinprize: String(num(m.totalwinprize, m.winprize || 0)),
     perkill: num(m.perkill, 0), prize: num(m.winprize, 0),
-    timeanddate: m.timeanddate || '', date: m.date || '', time: m.time || '',
+    /* v2.1.1: normalize time fields on read — the app's countdown parses
+     * `date + " " + time` with "yyyy-MM-dd hh:mm a", so stored "9" /
+     * "9.00" must reach the app as "09:00 AM". Old rows heal here. */
+    timeanddate: normTimeAndDate(m.timeanddate || '') || (m.timeanddate || ''),
+    date: m.date || '', time: normTime12(m.time || '') || (m.time || ''),
     map: m.map || '', entrytype: m.entrytype || '',
     limit_players: int(m.limit_players, m.slots || 0), slots: int(m.slots, m.limit_players || 0),
     joined: int(m.joined, 0), status: st,
@@ -1144,14 +1196,21 @@ var userHandlers = {
         var fee = num(m.entryfee, 0);
         var slots = int(m.slots, m.limit_players || 0);
         if (slots > 0 && int(m.joined, 0) >= slots) {
-          return errJson(res, 400, 'Match is full');
+          /* v2.1.1: error field MUST be the code string — JoinActivity's
+           * error handler switches on it (ALREADY_JOINED / MATCH_FULL /
+           * INSUFFICIENT_BALANCE / WALLET_ERROR) and shows `message`.
+           * A human sentence here made the app fall through to the
+           * generic "Unknown error occurred" toast. */
+          return errJson(res, 400, 'MATCH_FULL',
+            { error_code: 'MATCH_FULL', message: 'Match is full' });
         }
         return dbList('/participations').then(function (parts) {
           var dup = parts.some(function (p) { return p.user_id === u.id && p.match_id === m.id; });
-          if (dup) { return errJson(res, 400, 'You have already joined this match'); }
+          if (dup) { return errJson(res, 400, 'ALREADY_JOINED',
+            { error_code: 'ALREADY_JOINED', message: 'You have already joined this match' }); }
           if (fee > 0 && num((u.wallet || {}).balance, 0) < fee) {
-            return errJson(res, 400, 'Insufficient wallet balance to join this match',
-              { error_code: 'WALLET_ERROR' });
+            return errJson(res, 400, 'INSUFFICIENT_BALANCE',
+              { error_code: 'INSUFFICIENT_BALANCE', message: 'Insufficient wallet balance to join this match' });
           }
           var apply = fee > 0
             ? applyWallet(u.id, function (w) { w.balance -= fee; w.totalplayed += 1; return { type: 'match_join', amount: -fee, note: 'Joined match ' + m.matchno }; }, { type: 'match_join', reference: m.matchno })
@@ -2449,6 +2508,24 @@ var adminHandlers = {
         if (patch.matchtitle && !patch.title) { patch.title = patch.matchtitle; }
         if (patch.entryfee !== undefined) { patch.entryfee = num(patch.entryfee, 0); }
         if (patch.winprize !== undefined) { patch.winprize = num(patch.winprize, 0); }
+        /* v2.1.1: normalize time fields on edit (same as createMatch).
+         * If time/date change without timeanddate, rebuild timeanddate
+         * from the new date + normalized time so it never goes stale. */
+        if (patch.time !== undefined) {
+          var nt = normTime12(patch.time);
+          if (nt) { patch.time = nt; }
+        }
+        if (patch.timeanddate !== undefined) {
+          var ntad = normTimeAndDate(patch.timeanddate);
+          if (ntad) { patch.timeanddate = ntad; }
+        }
+        if (patch.timeanddate === undefined &&
+            (patch.time !== undefined || patch.date !== undefined)) {
+          var ed = patch.date !== undefined ? String(patch.date) : String(m.date || '');
+          var et = patch.time !== undefined ? normTime12(patch.time) || String(patch.time)
+            : normTime12(m.time || '') || String(m.time || '');
+          if (ed && et) { patch.timeanddate = ed + ' ' + et; }
+        }
         patch.updated_at = iso();
         return dbPatch('/matches/' + m.id, patch).then(function () {
           audit('admin.match_edit', a.id, 'match ' + m.matchno + ' edited');
@@ -3213,6 +3290,15 @@ function createMatch(body, admin) {
    * numeric matchno, keep it; otherwise generate a 6-digit one. */
   var givenNo = String(body.matchno || '').trim();
   var matchno = /^\d+$/.test(givenNo) ? givenNo : String((Date.now() % 900000) + 100000);
+  /* v2.1.1: store time in the app's "hh:mm a" format (see normTime12).
+   * The Admin picker sends "H:mm" and the free-text timeanddate field
+   * may hold "9.00" — both normalize here. If timeanddate is empty,
+   * derive it from date + time so the Admin list always shows one. */
+  var normT = normTime12(body.time || '');
+  var rawT = String(body.time || '');
+  var normTad = normTimeAndDate(body.timeanddate || '');
+  var rawDate = String(body.date || '');
+  if (!normTad && rawDate && normT) { normTad = rawDate + ' ' + normT; }
   var m = { id: id, matchno: matchno, matchtitle: title, title: title,
     gametype: gametype, game_type: gametype,
     matchtype: String(body.matchtype || body.type || ''),
@@ -3220,8 +3306,8 @@ function createMatch(body, admin) {
     winprize: num(body.winprize, 0),
     totalwinprize: num(body.totalwinprize, body.winprize || 0),
     perkill: num(body.perkill, 0),
-    timeanddate: String(body.timeanddate || ''),
-    date: String(body.date || ''), time: String(body.time || ''),
+    timeanddate: normTad || String(body.timeanddate || ''),
+    date: rawDate, time: normT || rawT,
     map: String(body.map || ''), entrytype: String(body.entrytype || ''),
     limit_players: int(body.limit_players, body.slots || 0),
     slots: int(body.slots, body.limit_players || 0),
