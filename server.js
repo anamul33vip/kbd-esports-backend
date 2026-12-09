@@ -355,6 +355,17 @@ function audit(action, actor, detail) {
   dbPut('/logs/' + id, { id: id, action: action, actor: actor || 'system',
     detail: detail || '', created_at: iso() }).catch(function () {});
 }
+/* v3.0 §11: audit2 — same as audit() but stores before/after snapshots
+ * on the /logs row, so the Audit Center can show what actually changed.
+ * before/after must be plain JSON (never passwords, hashes, secrets). */
+function audit2(action, actor, detail, before, after) {
+  var id = uid('log');
+  var row = { id: id, action: action, actor: actor || 'system',
+    detail: detail || '', created_at: iso() };
+  if (before !== undefined) { row.before = before === null ? null : before; }
+  if (after !== undefined) { row.after = after === null ? null : after; }
+  dbPut('/logs/' + id, row).catch(function () {});
+}
 
 /* In-app notifications (v1.4, 2026-12-08): the User app's NotificationsActivity
  * (bell inbox) reads GET /get_notifications.php and requires:
@@ -2309,9 +2320,60 @@ function fcmPushForNotification(n) {
   }).catch(function (e) { return { mode: 'targeted', error: e.message }; });
 }
 
+/* ---------------- PERF INSTRUMENTATION (v3.0 §8) ----------------
+ * In-memory request counters + ring (last 500: {method, path, ms,
+ * status}) + error ring (last 100: {at, path, message}). Counters are
+ * since process start. An hourly timer writes a snapshot row to
+ * /perf_metrics/{YYYY-MM-DDTHH} — PIN-DOWN (Worker C): the row uses
+ * EXACTLY these keys, nothing more: {hour, requests_total,
+ * requests_ok, requests_err, avg_ms, slow}. The app's flexible reader
+ * matches on first try. Best-effort: a failed write is swallowed. */
+var perfStartedAt = iso();
+var perfCounters = { total: 0, ok: 0, err: 0, slow: 0, msTotal: 0 };
+var perfRing = [];
+var perfErrRing = [];
+function perfRecord(method, path, ms, status) {
+  perfCounters.total++;
+  if (status >= 200 && status < 300) { perfCounters.ok++; }
+  else if (status >= 400) { perfCounters.err++; }
+  if (ms > 1000) { perfCounters.slow++; }
+  perfCounters.msTotal += ms;
+  perfRing.push({ method: method, path: path, ms: ms, status: status });
+  if (perfRing.length > 500) { perfRing.shift(); }
+}
+function perfHourKey(d) { return d.toISOString().slice(0, 13); }
+function perfSnapshotRow() {
+  var total = perfCounters.total;
+  return { hour: perfHourKey(new Date()), requests_total: total,
+    requests_ok: perfCounters.ok, requests_err: perfCounters.err,
+    avg_ms: total > 0 ? Math.round(perfCounters.msTotal / total) : 0,
+    slow: perfCounters.slow };
+}
+function perfWriteSnapshot() {
+  var row = perfSnapshotRow();
+  dbPut('/perf_metrics/' + row.hour, row).catch(function () {});
+}
+setInterval(perfWriteSnapshot, 3600 * 1000);
+function perfErrRecord(method, path, e) {
+  var msg = (e && e.message) || String(e || 'unknown error');
+  perfErrRing.push({ at: iso(), path: path, message: msg });
+  if (perfErrRing.length > 100) { perfErrRing.shift(); }
+  /* Errors are ALSO audited so they persist in /logs (spec §8: error
+   * audit rows use action `error.<route>`). */
+  var route = String(path || '').replace(/^\//, '').replace(/\.php$/, '').replace(/\//g, '.');
+  audit('error.' + (route || 'unknown'), 'system', method + ' ' + path + ': ' + msg);
+}
+
 /* ---------------- ADMIN API (/admin/...) ---------------- */
 var ALL_PERMS = ['users', 'wallet', 'deposits', 'withdrawals', 'matches',
-  'banners', 'notices', 'payments', 'admin_create', 'settings', 'logs'];
+  'banners', 'notices', 'payments', 'admin_create', 'settings', 'logs',
+  /* v3.0 (ultimate admin): the sub-admin create/edit handlers filter
+   * permissions through this list, so a key missing here can never be
+   * granted — and its endpoints would 403 every sub-admin (master
+   * bypasses all perms server-side, so only sub-admins are affected). */
+  'command', 'intel', 'tournaments', 'finance', 'security', 'automation',
+  'support', 'performance', 'tasks', 'datacenter', 'audit', 'assistant',
+  'assets', 'dashboard'];
 
 function adminAuth(req) {
   var h = req.headers['authorization'] || '';
@@ -2330,6 +2392,8 @@ function requireAdmin(req, res, perm) {
   return adminAuth(req).then(function (a) {
     if (!a) { errJson(res, 401, 'Admin authentication required'); return null; }
     if (perm && a.role !== 'master' && !(a.permissions && a.permissions[perm])) {
+      securityEvent('unauthorized', a.username,
+        'forbidden admin route (needs ' + perm + ')');
       errJson(res, 403, 'Forbidden: missing permission ' + perm);
       return null;
     }
@@ -2342,6 +2406,206 @@ function publicAdmin(a) {
     created_at: a.created_at || '' };
 }
 
+/* Security events (v3.0 §5): rows on failed admin login, TOTP failure,
+ * 403 from requireAdmin (unauthorized access attempt). Row:
+ * {id, type, actor, detail, created_at}. No passwords or secrets ever. */
+function securityEvent(type, actor, detail) {
+  var id = uid('sec');
+  dbPut('/security_events/' + id, { id: id, type: type, actor: actor || 'system',
+    detail: detail || '', created_at: iso() }).catch(function () {});
+}
+
+/* requireAdminAny: allow when role is master OR ANY of the listed perms.
+ * PIN-DOWN (Worker B): GET /admin/sessions.php + revoke accept EITHER
+ * 'command' OR 'security' (a security-only sub-admin would otherwise
+ * get 403). */
+function requireAdminAny(req, res, perms) {
+  return adminAuth(req).then(function (a) {
+    if (!a) { errJson(res, 401, 'Admin authentication required'); return null; }
+    if (a.role === 'master') { return a; }
+    var okPerm = false;
+    (perms || []).forEach(function (p) {
+      if (a.permissions && a.permissions[p]) { okPerm = true; }
+    });
+    if (!okPerm) {
+      securityEvent('unauthorized', a.username,
+        'forbidden admin route (needs ' + (perms || []).join(' or ') + ')');
+      errJson(res, 403, 'Forbidden: missing permission ' + (perms || []).join(' or '));
+      return null;
+    }
+    return a;
+  });
+}
+
+/* ---------------- TOTP (v3.0 §5, RFC 6238, SHA1, 30s step, ±1 window) ---------------- */
+var B32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+function base32Encode(buf) {
+  var out = '';
+  var bits = 0, val = 0;
+  for (var i = 0; i < buf.length; i++) {
+    val = (val << 8) | buf[i]; bits += 8;
+    while (bits >= 5) { out += B32_ALPHABET[(val >>> (bits - 5)) & 31]; bits -= 5; }
+  }
+  if (bits > 0) { out += B32_ALPHABET[(val << (5 - bits)) & 31]; }
+  return out;
+}
+function base32Decode(str) {
+  var s = String(str || '').replace(/=+$/, '').toUpperCase().replace(/[^A-Z2-7]/g, '');
+  var bits = 0, val = 0;
+  var bytes = [];
+  for (var i = 0; i < s.length; i++) {
+    var idx = B32_ALPHABET.indexOf(s[i]);
+    if (idx < 0) { return null; }
+    val = (val << 5) | idx; bits += 5;
+    if (bits >= 8) { bytes.push((val >>> (bits - 8)) & 255); bits -= 8; }
+  }
+  return Buffer.from(bytes);
+}
+function totpVerify(secret, code) {
+  var key = base32Decode(secret);
+  var c = String(code || '').replace(/\D/g, '');
+  if (!key || key.length === 0 || c.length !== 6) { return false; }
+  var now = Math.floor(Date.now() / 1000);
+  for (var w = -1; w <= 1; w++) {
+    var counter = Math.floor(now / 30) + w;
+    var buf = Buffer.alloc(8);
+    buf.writeUInt32BE(Math.floor(counter / 4294967296), 0);
+    buf.writeUInt32BE(counter >>> 0, 4);
+    var hmac = crypto.createHmac('sha1', key).update(buf).digest();
+    var off = hmac[hmac.length - 1] & 0x0f;
+    var v = ((hmac[off] & 0x7f) << 24) | ((hmac[off + 1] & 0xff) << 16) |
+      ((hmac[off + 2] & 0xff) << 8) | (hmac[off + 3] & 0xff);
+    var otp = ('000000' + (v % 1000000)).slice(-6);
+    var a = Buffer.from(otp, 'utf8'), b = Buffer.from(c, 'utf8');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) { return true; }
+  }
+  return false;
+}
+
+/* ---------------- SHARED EXECUTORS (direct handlers + approvals) ----------------
+ * The approvals engine MUST run the exact same delete/refund logic as the
+ * direct admin handlers — never a second copy. These helpers are the one
+ * implementation; both call sites use them. */
+/* Match delete: soft-delete + refund every joined player once
+ * (idempotent via p.refunded). Resolves {match, refunded}. */
+function deleteMatchById(matchId, admin) {
+  return dbGet('/matches/' + safeKey(matchId)).then(function (m) {
+    if (!m) { throw new Error('Match not found'); }
+    return dbPatch('/matches/' + m.id, { status: 'deleted' }).then(function () {
+      audit2('admin.match_delete', admin.id, 'match ' + m.matchno + ' deleted',
+        m, { id: m.id, matchno: m.matchno, status: 'deleted' });
+      return dbList('/participations').then(function (parts) {
+        var mine = parts.filter(function (p) { return p.match_id === m.id && !p.refunded; });
+        var chain = Promise.resolve(0);
+        mine.forEach(function (p) {
+          chain = chain.then(function (n) {
+            var fee = num(p.entry_fee, num(m.entryfee, 0));
+            var mark = function () {
+              return dbPatch('/participations/' + p.id,
+                { refunded: true, refunded_at: iso() }).then(function () { return n; });
+            };
+            if (fee <= 0) { return mark(); }
+            return applyWallet(p.user_id, function (w) {
+              w.balance += fee;
+              return { type: 'match_refund', amount: fee,
+                note: 'Refund for deleted match ' + m.matchno };
+            }, { type: 'match_refund', reference: m.matchno }).then(function () {
+              audit('match.refund', p.user_id,
+                'refund ' + fee + ' for deleted match ' + m.matchno);
+              return dbPatch('/participations/' + p.id,
+                { refunded: true, refunded_at: iso() }).then(function () { return n + 1; });
+            }).catch(function () { return n; });
+          });
+        });
+        return chain.then(function (n) { return { match: m, refunded: n }; });
+      });
+    });
+  });
+}
+/* User delete: refund the full withdrawable balance FIRST (recorded as a
+ * refund transaction), then soft-delete (status='deleted') + kill every
+ * session. The row is kept so refund + history stay visible. Resolves
+ * {user, refunded}. */
+function deleteUserById(userId, admin, reason) {
+  return findUserById(userId).then(function (u) {
+    if (!u) { throw new Error('User not found'); }
+    var refundAmt = Math.max(0, num((u.wallet || {}).balance, 0) - num((u.wallet || {}).held, 0));
+    var doRefund = refundAmt > 0
+      ? applyWallet(u.id, function (w) {
+          w.balance -= refundAmt;
+          return { type: 'refund', amount: -refundAmt,
+            note: 'Balance refunded on account delete by ' + admin.username + (reason ? ': ' + reason : '') };
+        }, { type: 'refund', reference: 'admin:' + admin.username })
+      : Promise.resolve(null);
+    return doRefund.then(function (r) {
+      /* applyWallet re-loaded + saved the user itself; this `u` still
+       * holds the PRE-refund wallet, so copy the changed fields back
+       * or saveUser below would overwrite the zeroed balance. */
+      if (r && r.wallet) {
+        u.wallet = u.wallet || {};
+        u.wallet.balance = r.wallet.balance;
+        u.wallet.withdrawableamount = r.wallet.withdrawableamount;
+      }
+      u.status = 'deleted';
+      u.deleted_at = iso(); u.deleted_by = admin.username;
+      if (reason) { u.ban_reason = reason; }
+      return dbList('/sessions').then(function (all) {
+        var kills = [];
+        (all || []).forEach(function (s) {
+          if (s && s.user_id === u.id) { kills.push(dbDelete('/sessions/' + s.id).catch(function () {})); }
+        });
+        return Promise.all(kills);
+      }).then(function () {
+        return saveUser(u);
+      }).then(function () {
+        audit('admin.user_delete', admin.id, 'user ' + u.username + ' deleted, refunded ' + refundAmt + (reason ? ' reason=' + reason : ''));
+        return { user: u, refunded: refundAmt };
+      });
+    });
+  });
+}
+/* Wallet refund: credit exactly like a credit, recorded as type refund
+ * with its own audit trail. Resolves the applyWallet result. */
+function refundWalletById(userId, amount, reason, admin) {
+  if (!userId) { throw new Error('user_id is required'); }
+  if (!amount || amount <= 0) { throw new Error('amount must be positive'); }
+  if (!reason) { throw new Error('reason is required'); }
+  return applyWallet(userId, function (w) {
+    w.balance += amount;
+    return { type: 'refund', amount: amount,
+      note: 'Refund by ' + admin.username + ': ' + reason };
+  }, { type: 'refund', reference: 'admin:' + admin.username }).then(function (r) {
+    audit('admin.wallet_adjust', admin.id, 'refund ' + amount + ' user=' + userId + ' reason=' + reason);
+    return r;
+  }).catch(function (e) {
+    if (e.message === 'user_not_found') { throw new Error('User not found'); }
+    throw e;
+  });
+}
+/* Approvals action table (v3.0 §5): the server EXECUTES the stored
+ * action on master approval — the app never executes it directly. */
+var APPROVAL_ACTIONS = ['match_delete', 'user_delete', 'wallet_refund'];
+function executeApprovalAction(action, payload, admin) {
+  payload = payload || {};
+  if (action === 'match_delete') {
+    if (!payload.match_id) { return Promise.reject(new Error('payload.match_id is required')); }
+    return deleteMatchById(String(payload.match_id), admin);
+  }
+  if (action === 'user_delete') {
+    if (!payload.user_id) { return Promise.reject(new Error('payload.user_id is required')); }
+    return deleteUserById(String(payload.user_id), admin, String(payload.reason || ''));
+  }
+  if (action === 'wallet_refund') {
+    return refundWalletById(String(payload.user_id || ''), num(payload.amount, 0),
+      String(payload.reason || ''), admin);
+  }
+  return Promise.reject(new Error('Unknown approval action'));
+}
+
+/* Tickets (v3.0 §7). */
+var TICKET_PRIORITIES = ['low', 'normal', 'high', 'urgent'];
+var TICKET_STATUSES = ['open', 'in_progress', 'resolved', 'closed'];
+
 var adminHandlers = {
   /* POST /admin/login.php */
   'POST /admin/login.php': function (req, res, body) {
@@ -2352,18 +2616,390 @@ var adminHandlers = {
       if (!idx || !idx.uid) { return errJson(res, 401, 'Invalid admin credentials'); }
       return dbGet('/admins/' + idx.uid).then(function (a) {
         if (!a || !checkPassword(password, a.password_hash) || a.disabled) {
+          securityEvent('failed_login', username, 'failed admin login ' + username);
           return errJson(res, 401, 'Invalid admin credentials');
         }
-        var token = randToken();
-        /* Admin sessions last 30 days (was 12h): the master admin was
-         * silently logged out every 12h and every action then failed
-         * with a bare 'Admin authentication required' toast. */
-        return dbPut('/admin_sessions/' + token, { token: token, admin_id: a.id,
-          expires_at: nowMs() + 30 * 24 * 3600 * 1000, created_at: iso() }).then(function () {
-          audit('admin.login', a.id, 'admin login ' + a.username);
-          ok(res, { token: token, role: a.role, permissions: a.permissions || {},
-            admin: publicAdmin(a) });
+        /* TOTP login contract — PIN-DOWN (Worker B): when this admin has
+         * TOTP enabled and the password is correct but NO totp_code was
+         * sent, return success:true WITH {totp_required:true} and NO
+         * token. success:false would make Api.call() throw, and the flag
+         * would never reach the app. With a correct totp_code, return
+         * the normal token response. A wrong code is a plain 401. */
+        return dbGet('/totp/' + safeKey(a.id)).then(function (t) {
+          if (t && t.enabled) {
+            var code = String(body.totp_code || '').trim();
+            if (!code) { return ok(res, { totp_required: true }); }
+            if (!totpVerify(t.secret, code)) {
+              securityEvent('totp_fail', a.username, 'TOTP verification failed for ' + a.username);
+              audit('security.totp_fail', a.id, 'TOTP failed for ' + a.username);
+              return errJson(res, 401, 'Invalid TOTP code');
+            }
+          }
+          var token = randToken();
+          /* Admin sessions last 30 days (was 12h): the master admin was
+           * silently logged out every 12h and every action then failed
+           * with a bare 'Admin authentication required' toast. */
+          return dbPut('/admin_sessions/' + token, { token: token, admin_id: a.id,
+            user_agent: req.headers['user-agent'] || '',
+            expires_at: nowMs() + 30 * 24 * 3600 * 1000, created_at: iso() }).then(function () {
+            audit('admin.login', a.id, 'admin login ' + a.username);
+            ok(res, { token: token, role: a.role, permissions: a.permissions || {},
+              admin: publicAdmin(a) });
+          });
         });
+      });
+    });
+  },
+
+  /* ---- TOTP (v3.0 §5) ---- */
+  /* POST /admin/security/totp/setup.php {} -> {secret, otpauth_url}.
+   * 160-bit base32 secret, stored under /totp/{adminId} with
+   * enabled:false until verified. NEVER log the secret. */
+  'POST /admin/security/totp/setup.php': function (req, res, body) {
+    return requireAdmin(req, res, 'security').then(function (a) {
+      if (!a) { return; }
+      var secret = base32Encode(crypto.randomBytes(20));
+      var otpauth = 'otpauth://totp/KBD:' + encodeURIComponent(a.username) +
+        '?secret=' + secret + '&issuer=' + encodeURIComponent('KBD Admin');
+      return dbPut('/totp/' + safeKey(a.id), { secret: secret, enabled: false,
+        created_at: iso() }).then(function () {
+        audit('admin.totp_setup', a.id, 'TOTP setup started for ' + a.username);
+        ok(res, { secret: secret, otpauth_url: otpauth });
+      });
+    });
+  },
+  /* POST /admin/security/totp/verify.php {code} -> enables TOTP. */
+  'POST /admin/security/totp/verify.php': function (req, res, body) {
+    return requireAdmin(req, res, 'security').then(function (a) {
+      if (!a) { return; }
+      var code = String(body.code || '').trim();
+      if (!code) { return errJson(res, 400, 'code is required'); }
+      return dbGet('/totp/' + safeKey(a.id)).then(function (t) {
+        if (!t || !t.secret) { return errJson(res, 400, 'TOTP is not set up — call setup first'); }
+        if (!totpVerify(t.secret, code)) {
+          securityEvent('totp_fail', a.username, 'TOTP verification failed for ' + a.username);
+          audit('security.totp_fail', a.id, 'TOTP verify failed for ' + a.username);
+          return errJson(res, 401, 'Invalid TOTP code');
+        }
+        return dbPatch('/totp/' + safeKey(a.id), { enabled: true }).then(function () {
+          audit('admin.totp_enable', a.id, 'TOTP enabled for ' + a.username);
+          ok(res, { enabled: true, message: 'TOTP enabled' });
+        });
+      });
+    });
+  },
+  /* POST /admin/security/totp/disable.php -> removes the TOTP row. */
+  'POST /admin/security/totp/disable.php': function (req, res, body) {
+    return requireAdmin(req, res, 'security').then(function (a) {
+      if (!a) { return; }
+      return dbDelete('/totp/' + safeKey(a.id)).then(function () {
+        audit('admin.totp_disable', a.id, 'TOTP disabled for ' + a.username);
+        ok(res, { enabled: false, message: 'TOTP disabled' });
+      });
+    });
+  },
+
+  /* ---- Sessions (v3.0 §1) — perm 'command' OR 'security' (pin-down) ---- */
+  /* GET /admin/sessions.php -> {admin_sessions, user_sessions}
+   * (limit 100 each, newest first). */
+  'GET /admin/sessions.php': function (req, res) {
+    return requireAdminAny(req, res, ['command', 'security']).then(function (a) {
+      if (!a) { return; }
+      return Promise.all([dbList('/admin_sessions'), dbList('/sessions')]).then(function (r) {
+        var adm = r[0] || [], usr = r[1] || [];
+        var byCreated = function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); };
+        adm.sort(byCreated); usr.sort(byCreated);
+        adm = adm.slice(0, 100); usr = usr.slice(0, 100);
+        var adminIds = [], userIds = [];
+        adm.forEach(function (s) { if (s.admin_id && adminIds.indexOf(s.admin_id) < 0) { adminIds.push(s.admin_id); } });
+        usr.forEach(function (s) { if (s.user_id && userIds.indexOf(s.user_id) < 0) { userIds.push(s.user_id); } });
+        var lookups = [];
+        adminIds.forEach(function (id) {
+          lookups.push(dbGet('/admins/' + safeKey(id)).then(function (x) {
+            return { kind: 'a', id: id, row: x };
+          }).catch(function () { return { kind: 'a', id: id, row: null }; }));
+        });
+        userIds.forEach(function (id) {
+          lookups.push(dbGet('/users/' + safeKey(id)).then(function (x) {
+            return { kind: 'u', id: id, row: x };
+          }).catch(function () { return { kind: 'u', id: id, row: null }; }));
+        });
+        return Promise.all(lookups).then(function (found) {
+          var adminById = {}, userById = {};
+          found.forEach(function (f) {
+            if (f.kind === 'a') { adminById[f.id] = f.row; }
+            else { userById[f.id] = f.row; }
+          });
+          ok(res, {
+            admin_sessions: adm.map(function (s) {
+              var ad = adminById[s.admin_id] || {};
+              return { id: s.id, username: ad.username || '', role: ad.role || '',
+                created_at: s.created_at || '', expires_at: s.expires_at || 0,
+                user_agent: s.user_agent || '' };
+            }),
+            user_sessions: usr.map(function (s) {
+              var uu = userById[s.user_id] || {};
+              return { id: s.id, user_id: s.user_id, username: uu.username || '',
+                device_id: s.device_id || '', app: s.app || '',
+                created_at: s.created_at || '', expires_at: s.expires_at || 0 };
+            })
+          });
+        });
+      });
+    });
+  },
+  /* POST /admin/sessions/{id}.php {action:"revoke"} — deletes that
+   * session row (admin_sessions or sessions — try both, report which). */
+  'POST /admin/sessions/{id}.php': function (req, res, body, raw, query, id) {
+    return requireAdminAny(req, res, ['command', 'security']).then(function (a) {
+      if (!a) { return; }
+      if (String(body.action || '') !== 'revoke') { return errJson(res, 400, 'action must be revoke'); }
+      return dbGet('/admin_sessions/' + safeKey(id)).then(function (s) {
+        if (s) {
+          return dbDelete('/admin_sessions/' + safeKey(id)).then(function () {
+            audit('admin.session_revoke', a.id, 'admin session revoked ' + id + ' by ' + a.username);
+            ok(res, { revoked: 'admin', id: id, message: 'Admin session revoked' });
+          });
+        }
+        return dbGet('/sessions/' + safeKey(id)).then(function (u) {
+          if (!u) { return errJson(res, 404, 'Session not found'); }
+          return dbDelete('/sessions/' + safeKey(id)).then(function () {
+            audit('admin.session_revoke', a.id, 'user session revoked ' + id + ' by ' + a.username);
+            ok(res, { revoked: 'user', id: id, message: 'User session revoked' });
+          });
+        });
+      });
+    });
+  },
+
+  /* ---- Approvals (v3.0 §5) ---- */
+  /* POST /admin/approvals.php {action, payload, note} (any admin):
+   * creates a pending approval row. Unknown action -> 400. */
+  'POST /admin/approvals.php': function (req, res, body) {
+    return requireAdmin(req, res).then(function (a) {
+      if (!a) { return; }
+      var action = String(body.action || '');
+      if (APPROVAL_ACTIONS.indexOf(action) < 0) {
+        return errJson(res, 400, 'Unknown approval action (match_delete|user_delete|wallet_refund)');
+      }
+      if (!isObj(body.payload)) { return errJson(res, 400, 'payload is required'); }
+      var id = uid('appr');
+      var row = { id: id, action: action, payload: body.payload,
+        requested_by: a.username, requested_at: iso(), status: 'pending',
+        decided_by: '', decided_at: '', note: String(body.note || '') };
+      return dbPut('/approvals/' + id, row).then(function () {
+        audit('admin.approval_request', a.id, 'approval requested: ' + action + ' by ' + a.username);
+        ok(res, { approval: row, message: 'Approval requested — a master must approve it' });
+      });
+    });
+  },
+  /* GET /admin/approvals.php?status=pending */
+  'GET /admin/approvals.php': function (req, res, body, raw, query) {
+    return requireAdmin(req, res).then(function (a) {
+      if (!a) { return; }
+      return dbList('/approvals').then(function (list) {
+        if (query.status) { list = list.filter(function (x) { return x.status === query.status; }); }
+        list.sort(function (x, y) { return String(y.requested_at || '').localeCompare(String(x.requested_at || '')); });
+        ok(res, { approvals: list, total: list.length });
+      });
+    });
+  },
+  /* POST /admin/approvals/{id}.php {decision: approved|rejected, note}
+   * MASTER ONLY. On approve the server EXECUTES the stored action
+   * (executeApprovalAction — the same delete/refund logic as the direct
+   * handlers) and only then marks the approval approved; a failed
+   * execution leaves it pending with a 400. On reject just marks it. */
+  'POST /admin/approvals/{id}.php': function (req, res, body, raw, query, id) {
+    return requireAdmin(req, res).then(function (a) {
+      if (!a) { return; }
+      if (a.role !== 'master') { return errJson(res, 403, 'Only master can decide approvals'); }
+      var decision = String(body.decision || '');
+      if (decision !== 'approved' && decision !== 'rejected') {
+        return errJson(res, 400, 'decision must be approved or rejected');
+      }
+      return dbGet('/approvals/' + safeKey(id)).then(function (row) {
+        if (!row) { return errJson(res, 404, 'Approval not found'); }
+        if (row.status !== 'pending') {
+          return errJson(res, 400, 'Approval already decided (' + row.status + ')');
+        }
+        var done = function (patch) {
+          return dbPatch('/approvals/' + row.id, patch).then(function () {
+            var updated = clone(row);
+            for (var k in patch) { updated[k] = patch[k]; }
+            return updated;
+          });
+        };
+        if (decision === 'rejected') {
+          var rej = { status: 'rejected', decided_by: a.username, decided_at: iso() };
+          if (body.note !== undefined) { rej.note = String(body.note); }
+          return done(rej).then(function (updated) {
+            audit('admin.approval_reject', a.id, 'approval ' + row.id + ' (' + row.action + ') rejected by ' + a.username);
+            ok(res, { approval: updated, message: 'Approval rejected' });
+          });
+        }
+        return executeApprovalAction(row.action, row.payload, a).then(function (result) {
+          var ap = { status: 'approved', decided_by: a.username, decided_at: iso() };
+          if (body.note !== undefined) { ap.note = String(body.note); }
+          return done(ap).then(function (updated) {
+            audit('admin.approval_approve', a.id, 'approval ' + row.id + ' (' + row.action + ') approved + executed by ' + a.username);
+            ok(res, { approval: updated, result: result, message: 'Approval executed' });
+          });
+        }, function (e) {
+          /* Execution failed: the approval stays pending (never marked
+           * approved) so master can retry after fixing the cause. */
+          return errJson(res, 400, 'Approval action failed: ' + e.message);
+        });
+      });
+    });
+  },
+
+  /* ---- Tickets (v3.0 §7, perm 'support') ---- */
+  /* GET /admin/tickets.php?status=&assignee=&priority=&limit=100.
+   * PIN-DOWN (Worker C): ?priority= is accepted alongside
+   * status/assignee. */
+  'GET /admin/tickets.php': function (req, res, body, raw, query) {
+    return requireAdmin(req, res, 'support').then(function (a) {
+      if (!a) { return; }
+      return dbList('/tickets').then(function (list) {
+        if (query.status) { list = list.filter(function (t) { return t.status === query.status; }); }
+        if (query.assignee) { list = list.filter(function (t) { return t.assignee === query.assignee; }); }
+        if (query.priority) { list = list.filter(function (t) { return t.priority === query.priority; }); }
+        var limit = parseInt(query.limit || '100', 10);
+        if (isNaN(limit) || limit <= 0) { limit = 100; }
+        list.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        list = list.slice(0, limit);
+        ok(res, { tickets: list, total: list.length });
+      });
+    });
+  },
+  /* POST /admin/tickets.php {username, subject, message, priority} —
+   * username must be a real user (400 otherwise). The row carries a
+   * `history` array (status changes: {by, status, at}) alongside
+   * `notes` — PIN-DOWN (Worker C); seeded with the creation entry. */
+  'POST /admin/tickets.php': function (req, res, body) {
+    return requireAdmin(req, res, 'support').then(function (a) {
+      if (!a) { return; }
+      var username = String(body.username || '').trim();
+      var subject = String(body.subject || '').trim();
+      var message = String(body.message || '').trim();
+      var priority = String(body.priority || 'normal');
+      if (!username || !subject || !message) {
+        return errJson(res, 400, 'username, subject and message are required');
+      }
+      if (TICKET_PRIORITIES.indexOf(priority) < 0) {
+        return errJson(res, 400, 'priority must be low, normal, high or urgent');
+      }
+      return findUserByName(username).then(function (u) {
+        if (!u) { return errJson(res, 400, 'Unknown username: ' + username); }
+        var id = uid('tick');
+        var row = { id: id, username: u.username, user_id: u.id, subject: subject,
+          message: message, status: 'open', priority: priority, assignee: '',
+          notes: [], history: [{ by: a.username, status: 'open', at: iso() }],
+          created_at: iso(), updated_at: iso(), first_response_at: '', resolved_at: '' };
+        return dbPut('/tickets/' + id, row).then(function () {
+          audit('admin.ticket_create', a.id, 'ticket ' + id + ' for ' + u.username + ' (' + priority + ')');
+          ok(res, { ticket: row, message: 'Ticket created' });
+        });
+      });
+    });
+  },
+  /* POST /admin/tickets/{id}.php {action: assign|note|status|priority, ...}
+   * note sets first_response_at on the first note; status 'resolved'
+   * sets resolved_at; every status change appends a history entry. */
+  'POST /admin/tickets/{id}.php': function (req, res, body, raw, query, id) {
+    return requireAdmin(req, res, 'support').then(function (a) {
+      if (!a) { return; }
+      var action = String(body.action || '');
+      return dbGet('/tickets/' + safeKey(id)).then(function (t) {
+        if (!t) { return errJson(res, 404, 'Ticket not found'); }
+        var patch = { updated_at: iso() };
+        if (action === 'assign') {
+          patch.assignee = String(body.assignee || '');
+        } else if (action === 'note') {
+          var text = String(body.text || '').trim();
+          if (!text) { return errJson(res, 400, 'text is required'); }
+          var notes = Array.isArray(t.notes) ? t.notes.slice() : [];
+          notes.push({ by: a.username, text: text, at: iso() });
+          patch.notes = notes;
+          if (!t.first_response_at) { patch.first_response_at = iso(); }
+        } else if (action === 'status') {
+          var st = String(body.status || '');
+          if (TICKET_STATUSES.indexOf(st) < 0) {
+            return errJson(res, 400, 'status must be open, in_progress, resolved or closed');
+          }
+          if (st !== t.status) {
+            var hist = Array.isArray(t.history) ? t.history.slice() : [];
+            hist.push({ by: a.username, status: st, at: iso() });
+            patch.history = hist;
+            patch.status = st;
+            if (st === 'resolved') { patch.resolved_at = iso(); }
+            else if (t.status === 'resolved') { patch.resolved_at = ''; }
+          }
+        } else if (action === 'priority') {
+          var pr = String(body.priority || '');
+          if (TICKET_PRIORITIES.indexOf(pr) < 0) {
+            return errJson(res, 400, 'priority must be low, normal, high or urgent');
+          }
+          patch.priority = pr;
+        } else {
+          return errJson(res, 400, 'Unknown action (assign|note|status|priority)');
+        }
+        return dbPatch('/tickets/' + t.id, patch).then(function () {
+          audit('admin.ticket_' + action, a.id, 'ticket ' + t.id + ' ' + action + ' by ' + a.username);
+          return dbGet('/tickets/' + t.id).then(function (nt) {
+            ok(res, { ticket: nt, message: 'Ticket updated' });
+          });
+        });
+      });
+    });
+  },
+
+  /* ---- Perf / health (v3.0 §1 + §8) ---- */
+  /* GET /admin/health.php (perm 'command'): counters are in-memory
+   * since process start; rtdb_ms is a measured RTDB read at request time. */
+  'GET /admin/health.php': function (req, res) {
+    return requireAdmin(req, res, 'command').then(function (a) {
+      if (!a) { return; }
+      var total = perfCounters.total;
+      var base = { uptime_s: Math.floor(process.uptime()), started_at: perfStartedAt,
+        requests_total: total, requests_ok: perfCounters.ok,
+        requests_err: perfCounters.err, requests_slow: perfCounters.slow,
+        error_rate: total > 0 ? Math.round(perfCounters.err / total * 10000) / 10000 : 0,
+        avg_ms: total > 0 ? Math.round(perfCounters.msTotal / total) : 0,
+        rtdb_ok: false, rtdb_ms: 0,
+        fcm_configured: !!(process.env.KBD_FCM_SERVICE_ACCOUNT && process.env.KBD_FCM_PROJECT_ID),
+        email_configured: !!EMAILUX_API_KEY, now: iso() };
+      var t0 = Date.now();
+      return dbGet('/admins/__health__').then(function () {
+        base.rtdb_ok = true; base.rtdb_ms = Date.now() - t0;
+        ok(res, base);
+      }).catch(function () {
+        base.rtdb_ok = false; base.rtdb_ms = Date.now() - t0;
+        ok(res, base);
+      });
+    });
+  },
+  /* GET /admin/perf/history.php: last 24 perf_metrics rows. */
+  'GET /admin/perf/history.php': function (req, res) {
+    return requireAdmin(req, res, 'performance').then(function (a) {
+      if (!a) { return; }
+      return dbList('/perf_metrics').then(function (list) {
+        list.sort(function (x, y) { return String(y.hour || '').localeCompare(String(x.hour || '')); });
+        ok(res, { hours: list.slice(0, 24) });
+      });
+    });
+  },
+  /* GET /admin/perf/errors.php?limit=100: /logs rows whose action
+   * starts with 'error.', newest first. */
+  'GET /admin/perf/errors.php': function (req, res, body, raw, query) {
+    return requireAdmin(req, res, 'performance').then(function (a) {
+      if (!a) { return; }
+      var limit = parseInt(query.limit || '100', 10);
+      if (isNaN(limit) || limit <= 0) { limit = 100; }
+      return dbList('/logs').then(function (list) {
+        list = list.filter(function (x) { return String(x.action || '').indexOf('error.') === 0; });
+        list.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        ok(res, { errors: list.slice(0, limit) });
       });
     });
   },
@@ -2506,48 +3142,11 @@ var adminHandlers = {
         }
         else if (action === 'suspend' || action === 'suspended') { u.status = 'suspended'; }
         else if (action === 'delete' || action === 'deleted') {
-          /* v2.2.3: deleting an account refunds the full withdrawable
-           * balance FIRST (recorded as a refund transaction + audit, and
-           * the wallet is zeroed), then soft-deletes: status='deleted'
-           * and every session killed. The row is kept so the refund +
-           * history stay visible; login treats deleted like banned.
-           * The admin sends the actual money to the user's number by
-           * hand — the response reports `refunded` so the Admin can
-           * show exactly how much to send. */
-          var refundAmt = Math.max(0, num((u.wallet || {}).balance, 0) - num((u.wallet || {}).held, 0));
-          var doRefund = refundAmt > 0
-            ? applyWallet(u.id, function (w) {
-                w.balance -= refundAmt;
-                return { type: 'refund', amount: -refundAmt,
-                  note: 'Balance refunded on account delete by ' + a.username + (reason ? ': ' + reason : '') };
-              }, { type: 'refund', reference: 'admin:' + a.username })
-            : Promise.resolve(null);
-          return doRefund.then(function (r) {
-            /* applyWallet re-loaded + saved the user itself; this
-             * handler's `u` still holds the PRE-refund wallet, so
-             * copy the two changed fields back or the saveUser below
-             * would overwrite the zeroed balance with the old one.
-             * (Only balance/withdrawableamount change in a refund.) */
-            if (r && r.wallet) {
-              u.wallet = u.wallet || {};
-              u.wallet.balance = r.wallet.balance;
-              u.wallet.withdrawableamount = r.wallet.withdrawableamount;
-            }
-            u.status = 'deleted';
-            u.deleted_at = iso(); u.deleted_by = a.username;
-            if (reason) { u.ban_reason = reason; }
-            return dbList('/sessions').then(function (all) {
-              var kills = [];
-              (all || []).forEach(function (s) {
-                if (s && s.user_id === u.id) { kills.push(dbDelete('/sessions/' + s.id).catch(function () {})); }
-              });
-              return Promise.all(kills);
-            }).then(function () {
-              return saveUser(u);
-            }).then(function () {
-              audit('admin.user_delete', a.id, 'user ' + u.username + ' deleted, refunded ' + refundAmt + (reason ? ' reason=' + reason : ''));
-              ok(res, { user: publicUser(u), refunded: refundAmt, message: 'User deleted' + (refundAmt > 0 ? ', ৳' + refundAmt + ' refunded' : '') });
-            });
+          /* Shared executor (also used by the approvals engine) — the
+           * refund-first + soft-delete logic lives in deleteUserById,
+           * not here. */
+          return deleteUserById(u.id, a, reason).then(function (r) {
+            ok(res, { user: publicUser(r.user), refunded: r.refunded, message: 'User deleted' + (r.refunded > 0 ? ', ৳' + r.refunded + ' refunded' : '') });
           });
         }
         else { return errJson(res, 400, 'Unknown action (ban|unban|suspend|activate|delete)'); }
@@ -2588,7 +3187,7 @@ var adminHandlers = {
           return { type: type === 'refund' ? 'refund' : 'admin_' + type, amount: (type === 'credit' || type === 'refund') ? amount : -amount,
             note: (type === 'refund' ? 'Refund by ' + a.username + ': ' : 'Admin adjust by ' + a.username + ': ') + reason };
         }, { type: type === 'refund' ? 'refund' : 'admin_' + type, reference: 'admin:' + a.username }).then(function (r) {
-          audit('admin.wallet_adjust', a.id, type + ' ' + amount + ' user=' + userId + ' reason=' + reason);
+          audit2('admin.wallet_adjust', a.id, type + ' ' + amount + ' user=' + userId + ' reason=' + reason, r.before, r.wallet);
           var result = { wallet: r.wallet, transaction: r.tx, message: 'Wallet adjusted' };
           return idemStore(idemKey, result).then(function () { ok(res, result); });
         }).catch(function (e) {
@@ -2632,6 +3231,7 @@ var adminHandlers = {
         var action = String(body.action || '');
         if (action === 'approve') {
           var ref = String(body.payment_reference || body.reference || '');
+          var beforeDep = clone(d);
           return getSettings().then(function (s) {
             var bonus = depositBonusFor(d.amount, s.deposit_bonus);
             return applyWallet(d.user_id, function (w) {
@@ -2650,14 +3250,15 @@ var adminHandlers = {
                 d.status = 'approved'; d.payment_reference = ref; d.updated_at = iso();
                 d.approved_by = a.username; d.bonus = bonus;
                 return dbPut('/deposits/' + d.id, d).then(function () {
-                  audit('admin.deposit_approve', a.id, 'deposit ' + d.id + ' ' + d.amount +
-                    (bonus > 0 ? ' + bonus ' + bonus : '') + ' ref=' + ref);
+                  audit2('admin.deposit_approve', a.id, 'deposit ' + d.id + ' ' + d.amount +
+                    (bonus > 0 ? ' + bonus ' + bonus : '') + ' ref=' + ref, beforeDep, d);
                   ok(res, { deposit: d, bonus: bonus, message: 'Deposit approved and credited' });
                 });
               });
             });
           });
         } else if (action === 'reject') {
+          var beforeDepR = clone(d);
           d.status = 'rejected'; d.updated_at = iso(); d.rejected_by = a.username;
           d.reject_reason = String(body.reason || '');
           return dbPut('/deposits/' + d.id, d).then(function () {
@@ -2669,7 +3270,7 @@ var adminHandlers = {
               ? reason + ' — ৳' + num(d.amount, 0) + (txn ? ' (TxnID ' + txn + ')' : '')
               : 'Your deposit of ৳' + num(d.amount, 0) + ' was rejected. Contact support for details.';
             return writeNotification(d.user_id, 'wallet', 'Deposit rejected', body).then(function () {
-              audit('admin.deposit_reject', a.id, 'deposit ' + d.id + ' rejected');
+              audit2('admin.deposit_reject', a.id, 'deposit ' + d.id + ' rejected', beforeDepR, d);
               ok(res, { deposit: d, message: 'Deposit rejected' });
             });
           });
@@ -2716,6 +3317,7 @@ var adminHandlers = {
         if (w.status !== 'pending') { return errJson(res, 400, 'Withdrawal is already ' + w.status); }
         var action = String(body.action || '');
         if (action === 'approve') {
+          var beforeWd = clone(w);
           // held amount becomes a real debit; paid total rises
           return applyWallet(w.user_id, function (wal) {
             wal.held -= w.amount; wal.balance -= w.amount; wal.paid += w.amount;
@@ -2724,11 +3326,12 @@ var adminHandlers = {
             w.status = 'approved'; w.updated_at = iso(); w.approved_by = a.username;
             w.payment_reference = String(body.payment_reference || body.reference || '');
             return dbPut('/withdrawals/' + w.id, w).then(function () {
-              audit('admin.withdraw_approve', a.id, 'withdraw ' + w.id + ' ' + w.amount);
+              audit2('admin.withdraw_approve', a.id, 'withdraw ' + w.id + ' ' + w.amount, beforeWd, w);
               ok(res, { withdrawal: w, message: 'Withdrawal approved' });
             });
           });
         } else if (action === 'reject') {
+          var beforeWdR = clone(w);
           // release the hold
           return applyWallet(w.user_id, function (wal) {
             wal.held -= w.amount;
@@ -2745,7 +3348,7 @@ var adminHandlers = {
                 : 'Your withdrawal of ৳' + num(w.amount, 0) +
                   ' was rejected and the amount was released back to your balance. Contact support for details.';
               return writeNotification(w.user_id, 'wallet', 'Withdrawal rejected', body).then(function () {
-                audit('admin.withdraw_reject', a.id, 'withdraw ' + w.id + ' rejected, hold released');
+                audit2('admin.withdraw_reject', a.id, 'withdraw ' + w.id + ' rejected, hold released', beforeWdR, w);
                 ok(res, { withdrawal: w, message: 'Withdrawal rejected, amount released' });
               });
             });
@@ -2797,43 +3400,14 @@ var adminHandlers = {
       if (!a) { return; }
       var action = String(body.action || 'edit');
       if (action === 'delete') {
-        return dbGet('/matches/' + safeKey(id)).then(function (m) {
-          if (!m) { return errJson(res, 404, 'Match not found'); }
-          return dbPatch('/matches/' + m.id, { status: 'deleted' }).then(function () {
-            audit('admin.match_delete', a.id, 'match ' + m.matchno + ' deleted');
-            /* Refund-on-delete (2026-12-09): every joined player gets the
-             * entry fee back automatically. Idempotent via p.refunded — a
-             * 2nd delete call never pays twice. One bad row must not fail
-             * the delete, so each refund is individually caught. */
-            return dbList('/participations').then(function (parts) {
-              var mine = parts.filter(function (p) { return p.match_id === m.id && !p.refunded; });
-              var chain = Promise.resolve(0);
-              mine.forEach(function (p) {
-                chain = chain.then(function (n) {
-                  var fee = num(p.entry_fee, num(m.entryfee, 0));
-                  var mark = function () {
-                    return dbPatch('/participations/' + p.id,
-                      { refunded: true, refunded_at: iso() }).then(function () { return n; });
-                  };
-                  if (fee <= 0) { return mark(); }
-                  return applyWallet(p.user_id, function (w) {
-                    w.balance += fee;
-                    return { type: 'match_refund', amount: fee,
-                      note: 'Refund for deleted match ' + m.matchno };
-                  }, { type: 'match_refund', reference: m.matchno }).then(function () {
-                    audit('match.refund', p.user_id,
-                      'refund ' + fee + ' for deleted match ' + m.matchno);
-                    return dbPatch('/participations/' + p.id,
-                      { refunded: true, refunded_at: iso() }).then(function () { return n + 1; });
-                  }).catch(function () { return n; });
-                });
-              });
-              return chain.then(function (n) {
-                ok(res, { message: 'Match deleted' +
-                  (n > 0 ? ' — ' + n + ' player(s) refunded' : ''), refunded: n });
-              });
-            });
-          });
+        /* Shared executor (also used by the approvals engine) — the
+         * delete + refund logic lives in deleteMatchById, not here. */
+        return deleteMatchById(id, a).then(function (r) {
+          ok(res, { message: 'Match deleted' +
+            (r.refunded > 0 ? ' — ' + r.refunded + ' player(s) refunded' : ''), refunded: r.refunded });
+        }).catch(function (e) {
+          if (e.message === 'Match not found') { return errJson(res, 404, e.message); }
+          throw e;
         });
       }
       if (action === 'duplicate') {
@@ -2884,8 +3458,8 @@ var adminHandlers = {
         }
         patch.updated_at = iso();
         return dbPatch('/matches/' + m.id, patch).then(function () {
-          audit('admin.match_edit', a.id, 'match ' + m.matchno + ' edited');
           return dbGet('/matches/' + m.id).then(function (nm) {
+            audit2('admin.match_edit', a.id, 'match ' + m.matchno + ' edited', m, nm);
             ok(res, { match: matchPublic(nm, true), message: 'Match updated' });
           });
         });
@@ -3208,7 +3782,7 @@ var adminHandlers = {
         return dbPut('/admins/' + id, sub).then(function () {
           return dbPut('/admins_by_name/' + safeKey(username.toLowerCase()), { uid: id });
         }).then(function () {
-          audit('admin.subadmin_create', a.id, 'subadmin ' + username);
+          audit2('admin.subadmin_create', a.id, 'subadmin ' + username, null, publicAdmin(sub));
           ok(res, { subadmin: publicAdmin(sub) });
         });
       });
@@ -3264,13 +3838,14 @@ var adminHandlers = {
         var chain = Promise.resolve();
         if (body.permissions) {
           chain = chain.then(function () {
+            var beforePerms = clone(s.permissions || {});
             var perms = clone(s.permissions || {});
             ALL_PERMS.forEach(function (p) {
               if (body.permissions[p] !== undefined) { perms[p] = !!body.permissions[p]; }
             });
             return dbPatch('/admins/' + id, { permissions: perms }).then(function () {
               changed.push('permissions');
-              audit('admin.subadmin_edit', a.id, 'subadmin ' + s.username + ' permissions updated');
+              audit2('admin.subadmin_edit', a.id, 'subadmin ' + s.username + ' permissions updated', beforePerms, perms);
             });
           });
         }
@@ -3278,7 +3853,10 @@ var adminHandlers = {
           chain = chain.then(function () {
             return dbPatch('/admins/' + id, { password_hash: hashPassword(String(body.password)) }).then(function () {
               changed.push('password');
-              audit('admin.subadmin_password_reset', a.id, 'subadmin ' + s.username + ' password reset');
+              /* Never store a hash (or anything derived from it) in a log
+               * row — the before/after here is only a changed-flag. */
+              audit2('admin.subadmin_password_reset', a.id, 'subadmin ' + s.username + ' password reset',
+                { password_changed: false }, { password_changed: true });
             });
           });
         } else if (body.password) {
@@ -3311,9 +3889,13 @@ var adminHandlers = {
         if (body[f] !== undefined) { patch[f] = body[f]; }
       });
       if (!Object.keys(patch).length) { return errJson(res, 400, 'No settings fields provided'); }
-      return dbPatch('/settings', patch).then(function () {
-        audit('admin.settings', a.id, 'settings updated: ' + Object.keys(patch).join(','));
-        ok(res, { message: 'Settings saved' });
+      return getSettings().then(function (cur) {
+        var before = {};
+        Object.keys(patch).forEach(function (k) { before[k] = cur[k]; });
+        return dbPatch('/settings', patch).then(function () {
+          audit2('admin.settings', a.id, 'settings updated: ' + Object.keys(patch).join(','), before, patch);
+          ok(res, { message: 'Settings saved' });
+        });
       });
     });
   },
@@ -3361,8 +3943,12 @@ var adminHandlers = {
         };
         return tryName().then(function (filename) {
           var url = imageUrl(filename);
+          /* v3.0 §13: store the SHA-256 of the image bytes at upload time
+           * so the Asset Library can spot duplicates without re-reading. */
+          var hash = crypto.createHash('sha256').update(buf).digest('hex');
           var record = { filename: filename, slot: slot, content_type: 'image/webp',
-            size: buf.length, created_at: iso(), created_by: a.id, data: b64 };
+            size: buf.length, hash: hash,
+            created_at: iso(), created_by: a.id, data: b64 };
           return dbPut('/images/' + safeKey(filename), record).then(function () {
             return dbPut(counterPath, { count: count + 1, updated_at: iso() });
           }).then(function () {
@@ -3378,7 +3964,7 @@ var adminHandlers = {
               banners are separate /banners records pointing at the URL) */
           }).then(function () {
             audit('admin.image_upload', a.id, 'image ' + filename + ' slot=' + slot);
-            ok(res, { url: url, filename: filename, slot: slot });
+            ok(res, { url: url, filename: filename, slot: slot, hash: hash });
           });
         });
       });
@@ -3645,8 +4231,2307 @@ var adminHandlers = {
         });
       });
     });
+  },
+
+  /* ================= v3.0 §1 — COMMAND CENTER (perm 'command') ================= */
+  'GET /admin/command/overview.php': function (req, res) {
+    return requireAdmin(req, res, 'command').then(function (a) {
+      if (!a) { return; }
+      return Promise.all([dbList('/deposits'), dbList('/withdrawals'), dbList('/approvals'),
+        dbList('/tickets'), dbList('/admin_tasks'), dbList('/admin_sessions'),
+        dbList('/security_events'), dbList('/logs')]).then(function (r) {
+        var deps = r[0], wds = r[1], apprs = r[2], ticks = r[3], tasks = r[4],
+          asess = r[5], secs = r[6], logs = r[7];
+        var now = Date.now();
+        var pendDeps = deps.filter(function (d) { return d.status === 'pending'; });
+        var pendWds = wds.filter(function (w) { return w.status === 'pending'; });
+        var pendAppr = apprs.filter(function (x) { return x.status === 'pending'; });
+        var openTicks = ticks.filter(function (t) { return t.status === 'open' || t.status === 'in_progress'; });
+        var overdue = tasks.filter(function (t) {
+          return t.status !== 'done' && t.due_at && Date.parse(String(t.due_at)) < now;
+        });
+        var failed24 = secs.filter(function (s) {
+          return s.type === 'failed_login' && Date.parse(String(s.created_at || '')) > now - 24 * 3600 * 1000;
+        }).length;
+        var activeSess = asess.filter(function (s) { return !s.expires_at || s.expires_at > now; }).length;
+        logs.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        var alerts = [];
+        if (failed24 > 5) {
+          alerts.push({ level: 'high', text: 'Failed admin logins in 24h: ' + failed24, at: iso() });
+        }
+        pendDeps.forEach(function (d) {
+          if (Date.parse(String(d.created_at || '')) < now - 2 * 3600 * 1000) {
+            alerts.push({ level: 'medium', text: 'Deposit pending over 2h: ৳' + num(d.amount, 0) +
+              ' from ' + (d.username || d.user_id || '') + ' (' + d.id + ')', at: d.created_at || '' });
+          }
+        });
+        if (pendAppr.length) {
+          alerts.push({ level: 'medium', text: pendAppr.length + ' approval(s) awaiting a master decision', at: iso() });
+        }
+        ok(res, { pending_deposits: pendDeps.length, pending_withdrawals: pendWds.length,
+          pending_approvals: pendAppr.length, open_tickets: openTicks.length,
+          overdue_tasks: overdue.length, active_admin_sessions: activeSess,
+          failed_logins_24h: failed24, recent_logs: logs.slice(0, 20), alerts: alerts });
+      });
+    });
+  },
+  'GET /admin/command/search.php': function (req, res, body, raw, query) {
+    return requireAdmin(req, res, 'command').then(function (a) {
+      if (!a) { return; }
+      var q = String((query && query.q) || '').trim();
+      if (!q) { return errJson(res, 400, 'q is required'); }
+      var ql = q.toLowerCase();
+      return Promise.all([dbList('/users'), dbList('/matches'), dbList('/transactions'),
+        dbList('/logs')]).then(function (r) {
+        var users = r[0].filter(function (u) {
+          return (u.username || '').toLowerCase().indexOf(ql) >= 0 ||
+            (u.email || '').toLowerCase().indexOf(ql) >= 0 ||
+            (u.phone || '').indexOf(q) >= 0;
+        }).slice(0, 10).map(publicUser);
+        var matches = r[1].filter(function (m) {
+          return String(m.matchno || '').indexOf(q) >= 0 ||
+            (m.matchtitle || m.title || '').toLowerCase().indexOf(ql) >= 0;
+        }).slice(0, 10);
+        var txs = r[2].filter(function (t) {
+          return String(t.id || '').indexOf(q) >= 0 ||
+            (t.reference || '').toLowerCase().indexOf(ql) >= 0;
+        }).slice(0, 10);
+        var logs = r[3].filter(function (l) {
+          return (l.detail || '').toLowerCase().indexOf(ql) >= 0 ||
+            (l.action || '').toLowerCase().indexOf(ql) >= 0;
+        }).slice(0, 10);
+        ok(res, { users: users, matches: matches, transactions: txs, logs: logs });
+      });
+    });
+  },
+
+  /* ================= v3.0 §2 — USER INTELLIGENCE (perm 'intel') ================= */
+  'GET /admin/users/intel.php': function (req, res) {
+    return requireAdmin(req, res, 'intel').then(function (a) {
+      if (!a) { return; }
+      return loadIntelData().then(function (D) {
+        var now = Date.now();
+        var dayMs = 24 * 3600 * 1000;
+        var statsById = {};
+        var rows = D.users.map(function (u) {
+          var st = computeUserStats(u, D);
+          statsById[u.id] = st;
+          return { id: u.id, username: u.username, email: u.email || '',
+            phone: u.phone || '', created_at: u.created_at || '',
+            deposits_total: st.deposits_total, withdrawals_total: st.withdrawals_total,
+            ltv: st.ltv, joins: st.joins, wins: st.wins,
+            last_active_at: st.last_active_at, engagement: st.engagement,
+            risk: st.risk, devices: st.devices };
+        });
+        var active = function (ms) {
+          return rows.filter(function (r) {
+            return Date.parse(String(r.last_active_at || '')) > now - ms;
+          }).length;
+        };
+        var active7 = active(7 * dayMs), active30 = active(30 * dayMs);
+        var inactive30 = rows.length - active30;
+        var returning = 0, oneTime = 0;
+        D.users.forEach(function (u) {
+          var st = statsById[u.id];
+          var acts = st.logins + st.joins;
+          if (acts >= 2) { returning++; }
+          else if (acts === 1) { oneTime++; }
+        });
+        var funnel = lastNDays(14).map(function (d) {
+          return { date: d, registrations: D.users.filter(function (u) {
+            return String(u.created_at || '').slice(0, 10) === d;
+          }).length };
+        });
+        var cohortMap = {};
+        D.users.forEach(function (u) {
+          var wk = isoWeekOf(u.created_at);
+          if (!wk) { return; }
+          if (!cohortMap[wk]) { cohortMap[wk] = { week: wk, users: 0, active_7d: 0, active_30d: 0 }; }
+          var c = cohortMap[wk];
+          c.users++;
+          var created = Date.parse(String(u.created_at || ''));
+          var last = Date.parse(String(statsById[u.id].last_active_at || ''));
+          if (!isNaN(created) && !isNaN(last)) {
+            if (last <= created + 7 * dayMs) { c.active_7d++; }
+            if (last <= created + 30 * dayMs) { c.active_30d++; }
+          }
+        });
+        var cohorts = Object.keys(cohortMap).map(function (k) { return cohortMap[k]; });
+        cohorts.sort(function (x, y) { return String(x.week).localeCompare(String(y.week)); });
+        ok(res, { summary: { total_users: rows.length, active_7d: active7,
+          active_30d: active30, inactive_30d: inactive30,
+          returning_users: returning, one_time_users: oneTime },
+          funnel: funnel, cohorts: cohorts, users: rows });
+      });
+    });
+  },
+  'GET /admin/users/intel/compare.php': function (req, res, body, raw, query) {
+    return requireAdmin(req, res, 'intel').then(function (a) {
+      if (!a) { return; }
+      var ida = String((query && query.a) || ''), idb = String((query && query.b) || '');
+      if (!ida || !idb) { return errJson(res, 400, 'a and b user ids are required'); }
+      return loadIntelData().then(function (D) {
+        var ua = null, ub = null;
+        D.users.forEach(function (u) {
+          if (u.id === ida) { ua = u; }
+          if (u.id === idb) { ub = u; }
+        });
+        if (!ua || !ub) { return errJson(res, 404, 'One or both users not found'); }
+        var pack = function (u) {
+          var st = computeUserStats(u, D);
+          return { user: publicUser(u), stats: st };
+        };
+        ok(res, { a: pack(ua), b: pack(ub) });
+      });
+    });
+  },
+  'GET /admin/users/intel/{id}.php': function (req, res, body, raw, query, id) {
+    return requireAdmin(req, res, 'intel').then(function (a) {
+      if (!a) { return; }
+      return loadIntelData().then(function (D) {
+        var u = null;
+        D.users.forEach(function (x) { if (x.id === id) { u = x; } });
+        if (!u) { return errJson(res, 404, 'User not found'); }
+        var st = computeUserStats(u, D);
+        ok(res, { user: publicUser(u), stats: st, timeline: userTimeline(u, D) });
+      });
+    });
+  },
+
+  /* ================= v3.0 §3 — TOURNAMENTS (perm 'tournaments') ================= */
+  'GET /admin/tournaments.php': function (req, res) {
+    return requireAdmin(req, res, 'tournaments').then(function (a) {
+      if (!a) { return; }
+      return Promise.all([dbList('/tournaments'), dbList('/tournament_teams'),
+        dbList('/bracket_matches')]).then(function (r) {
+        var list = r[0], teams = r[1], bms = r[2];
+        list.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        ok(res, { tournaments: list.map(function (t) {
+          var tc = teams.filter(function (x) { return x.tournament_id === t.id; }).length;
+          var done = bms.filter(function (x) { return x.tournament_id === t.id && x.status === 'done'; });
+          var rounds = {};
+          done.forEach(function (x) { rounds[x.round + ':' + (x.bracket || 'winners')] = true; });
+          return { id: t.id, name: t.name, format: t.format, size: t.size,
+            status: t.status, game_type: t.game_type || '', champion: t.champion || '',
+            created_at: t.created_at || '', created_by: t.created_by || '',
+            teams_count: tc, rounds_played: Object.keys(rounds).length };
+        }), total: list.length });
+      });
+    });
+  },
+  'POST /admin/tournaments.php': function (req, res, body) {
+    return requireAdmin(req, res, 'tournaments').then(function (a) {
+      if (!a) { return; }
+      var name = String(body.name || '').trim();
+      var format = String(body.format || 'single');
+      var size = int(body.size, 0);
+      if (!name) { return errJson(res, 400, 'name is required'); }
+      if (format !== 'single' && format !== 'double' && format !== 'roundrobin') {
+        return errJson(res, 400, 'format must be single, double or roundrobin');
+      }
+      if (size !== 4 && size !== 8 && size !== 16) {
+        return errJson(res, 400, 'size must be 4, 8 or 16');
+      }
+      var id = uid('trn');
+      var t = { id: id, name: name, format: format, size: size,
+        game_type: String(body.game_type || ''), status: 'registration',
+        champion: '', created_at: iso(), created_by: a.username };
+      return dbPut('/tournaments/' + id, t).then(function () {
+        audit2('admin.tournament_create', a.id, 'tournament ' + name + ' (' + format + ' x' + size + ')', null, t);
+        ok(res, { tournament: t, message: 'Tournament created' });
+      });
+    });
+  },
+  'GET /admin/tournaments/{id}.php': function (req, res, body, raw, query, id) {
+    return requireAdmin(req, res, 'tournaments').then(function (a) {
+      if (!a) { return; }
+      return dbGet('/tournaments/' + safeKey(id)).then(function (t) {
+        if (!t) { return errJson(res, 404, 'Tournament not found'); }
+        return Promise.all([dbList('/tournament_teams'), dbList('/bracket_matches')]).then(function (r) {
+          var teams = r[0].filter(function (x) { return x.tournament_id === t.id; });
+          var bracket = r[1].filter(function (x) { return x.tournament_id === t.id; });
+          bracket.sort(function (x, y) {
+            return int(x.round, 0) - int(y.round, 0) ||
+              String(x.bracket || '').localeCompare(String(y.bracket || '')) ||
+              int(x.position, 0) - int(y.position, 0);
+          });
+          ok(res, { tournament: t, teams: teams, bracket: bracket });
+        });
+      });
+    });
+  },
+  'POST /admin/tournaments/{id}/teams.php': function (req, res, body, raw, query, id) {
+    return requireAdmin(req, res, 'tournaments').then(function (a) {
+      if (!a) { return; }
+      var userId = String(body.user_id || '');
+      if (!userId) { return errJson(res, 400, 'user_id is required'); }
+      return dbGet('/tournaments/' + safeKey(id)).then(function (t) {
+        if (!t) { return errJson(res, 404, 'Tournament not found'); }
+        if (t.status !== 'registration') {
+          return errJson(res, 400, 'Registration is closed (tournament is ' + t.status + ')');
+        }
+        return findUserById(userId).then(function (u) {
+          if (!u) { return errJson(res, 404, 'User not found'); }
+          return dbList('/tournament_teams').then(function (teams) {
+            var mine = teams.filter(function (x) { return x.tournament_id === t.id; });
+            var dupe = mine.some(function (x) { return x.user_id === u.id; });
+            if (dupe) { return errJson(res, 400, 'This user is already registered in the tournament'); }
+            if (mine.length >= int(t.size, 0)) {
+              return errJson(res, 400, 'Tournament is full (' + t.size + ' teams)');
+            }
+            var tid = uid('tm');
+            var team = { id: tid, tournament_id: t.id, user_id: u.id,
+              team_name: u.username, created_at: iso() };
+            return dbPut('/tournament_teams/' + tid, team).then(function () {
+              audit('admin.tournament_team_add', a.id, 'team ' + u.username + ' joined tournament ' + t.name);
+              ok(res, { team: team, message: 'Team registered' });
+            });
+          });
+        });
+      });
+    });
+  },
+  'DELETE /admin/tournaments/{id}/teams.php': function (req, res, body, raw, query, id) {
+    return requireAdmin(req, res, 'tournaments').then(function (a) {
+      if (!a) { return; }
+      var teamId = String(body.team_id || (query && query.team_id) || '');
+      if (!teamId) { return errJson(res, 400, 'team_id is required'); }
+      return dbGet('/tournaments/' + safeKey(id)).then(function (t) {
+        if (!t) { return errJson(res, 404, 'Tournament not found'); }
+        if (t.status !== 'registration') {
+          return errJson(res, 400, 'Teams can only be removed during registration');
+        }
+        return dbGet('/tournament_teams/' + safeKey(teamId)).then(function (team) {
+          if (!team || team.tournament_id !== t.id) {
+            return errJson(res, 404, 'Team not found in this tournament');
+          }
+          return dbDelete('/tournament_teams/' + safeKey(teamId)).then(function () {
+            audit('admin.tournament_team_remove', a.id, 'team ' + (team.team_name || teamId) + ' removed from ' + t.name);
+            ok(res, { message: 'Team removed' });
+          });
+        });
+      });
+    });
+  },
+  'POST /admin/tournaments/{id}/seed.php': function (req, res, body, raw, query, id) {
+    return requireAdmin(req, res, 'tournaments').then(function (a) {
+      if (!a) { return; }
+      var mode = String(body.mode || 'random');
+      if (mode !== 'random' && mode !== 'ltv') {
+        return errJson(res, 400, 'mode must be random or ltv');
+      }
+      return dbGet('/tournaments/' + safeKey(id)).then(function (t) {
+        if (!t) { return errJson(res, 404, 'Tournament not found'); }
+        if (t.status !== 'registration') {
+          return errJson(res, 400, 'Tournament is already ' + t.status);
+        }
+        return Promise.all([dbList('/tournament_teams'), dbList('/bracket_matches'),
+          loadIntelData()]).then(function (r) {
+          var teams = r[0].filter(function (x) { return x.tournament_id === t.id; });
+          var existing = r[1].filter(function (x) { return x.tournament_id === t.id; });
+          var D = r[2];
+          if (existing.length) { return errJson(res, 400, 'Bracket already generated'); }
+          if (teams.length !== int(t.size, 0)) {
+            return errJson(res, 400, 'Need exactly ' + t.size + ' teams to seed (have ' + teams.length + ')');
+          }
+          var ordered = teams.slice();
+          if (mode === 'ltv') {
+            var ltvByUser = {};
+            D.users.forEach(function (u) { ltvByUser[u.id] = computeUserStats(u, D).ltv; });
+            ordered.sort(function (x, y) {
+              return (ltvByUser[y.user_id] || 0) - (ltvByUser[x.user_id] || 0);
+            });
+          } else {
+            ordered = shuffleArr(ordered);
+          }
+          /* ordered[0] is seed 1, ordered[1] is seed 2, ...; the standard
+           * seeding order maps seed numbers to bracket slots. */
+          var writes = [];
+          var created = [];
+          var mk = function (round, bracket, position, teamA, teamB) {
+            var bid = uid('bm');
+            var row = { id: bid, tournament_id: t.id, round: round, bracket: bracket,
+              position: position, team_a: teamA || '', team_b: teamB || '',
+              score_a: 0, score_b: 0, winner: '', status: 'pending', created_at: iso() };
+            created.push(row);
+            writes.push(dbPut('/bracket_matches/' + bid, row));
+          };
+          if (t.format === 'roundrobin') {
+            var pos = 0;
+            for (var i = 0; i < ordered.length; i++) {
+              for (var j = i + 1; j < ordered.length; j++) {
+                mk(1, 'winners', pos++, ordered[i].team_name, ordered[j].team_name);
+              }
+            }
+          } else {
+            var order = seedOrderFor(int(t.size, 0));
+            var bySeed = {};
+            ordered.forEach(function (tm, i) { bySeed[i + 1] = tm.team_name; });
+            for (var k = 0; k < order.length; k += 2) {
+              mk(1, 'winners', k / 2, bySeed[order[k]], bySeed[order[k + 1]]);
+            }
+          }
+          return Promise.all(writes).then(function () {
+            return dbPatch('/tournaments/' + t.id, { status: 'live' }).then(function () {
+              audit('admin.tournament_seed', a.id, 'tournament ' + t.name + ' seeded (' + mode + '), ' + created.length + ' matches');
+              ok(res, { bracket: created, message: 'Bracket generated — tournament is live' });
+            });
+          });
+        });
+      });
+    });
+  },
+  'POST /admin/tournaments/{id}/result.php': function (req, res, body, raw, query, id) {
+    return requireAdmin(req, res, 'tournaments').then(function (a) {
+      if (!a) { return; }
+      var matchId = String(body.match_id || '');
+      var scoreA = int(body.score_a, -1), scoreB = int(body.score_b, -1);
+      var winner = String(body.winner || '');
+      if (!matchId) { return errJson(res, 400, 'match_id is required'); }
+      if (scoreA < 0 || scoreB < 0) { return errJson(res, 400, 'score_a and score_b are required'); }
+      if (scoreA === scoreB) { return errJson(res, 400, 'A draw has no winner — set different scores'); }
+      if (!winner) { return errJson(res, 400, 'winner is required'); }
+      return dbGet('/tournaments/' + safeKey(id)).then(function (t) {
+        if (!t) { return errJson(res, 404, 'Tournament not found'); }
+        return dbGet('/bracket_matches/' + safeKey(matchId)).then(function (m) {
+          if (!m || m.tournament_id !== t.id) { return errJson(res, 404, 'Bracket match not found'); }
+          if (m.status === 'done' && m.verified) {
+            return errJson(res, 400, 'This match is already verified');
+          }
+          if (winner !== m.team_a && winner !== m.team_b) {
+            return errJson(res, 400, 'winner must be one of the two teams');
+          }
+          var implied = scoreA > scoreB ? m.team_a : m.team_b;
+          if (winner !== implied) {
+            return errJson(res, 400, 'Scores imply ' + implied + ' won, but winner is ' + winner);
+          }
+          var patch = { score_a: scoreA, score_b: scoreB, winner: winner,
+            status: 'done', verified: false, verified_by: '' };
+          return dbPatch('/bracket_matches/' + m.id, patch).then(function () {
+            audit('admin.tournament_result', a.id, 'tournament ' + t.name + ' match ' + m.id + ' recorded ' + scoreA + '-' + scoreB + ' winner ' + winner + ' (awaiting verification)');
+            return dbGet('/bracket_matches/' + m.id).then(function (nm) {
+              ok(res, { match: nm, message: 'Result recorded — verify it to advance the winner' });
+            });
+          });
+        });
+      });
+    });
+  },
+  'POST /admin/tournaments/{id}/verify.php': function (req, res, body, raw, query, id) {
+    return requireAdmin(req, res, 'tournaments').then(function (a) {
+      if (!a) { return; }
+      if (a.role !== 'master') { return errJson(res, 403, 'Only master can verify results'); }
+      var matchId = String(body.match_id || '');
+      if (!matchId) { return errJson(res, 400, 'match_id is required'); }
+      if (body.verify !== true && String(body.verify) !== 'true') {
+        return errJson(res, 400, 'verify must be true');
+      }
+      return dbGet('/tournaments/' + safeKey(id)).then(function (t) {
+        if (!t) { return errJson(res, 404, 'Tournament not found'); }
+        return dbGet('/bracket_matches/' + safeKey(matchId)).then(function (m) {
+          if (!m || m.tournament_id !== t.id) { return errJson(res, 404, 'Bracket match not found'); }
+          if (m.status !== 'done') {
+            return errJson(res, 400, 'No result recorded for this match yet');
+          }
+          if (m.verified) { return errJson(res, 400, 'This result is already verified'); }
+          return dbPatch('/bracket_matches/' + m.id, { verified: true, verified_by: a.username }).then(function () {
+            return advanceTournamentWinner(t, m).then(function () {
+              audit('admin.tournament_verify', a.id, 'tournament ' + t.name + ' match ' + m.id + ' verified, winner ' + m.winner + ' advanced');
+              return dbGet('/bracket_matches/' + m.id).then(function (nm) {
+                ok(res, { match: nm, message: 'Result verified — winner advanced' });
+              });
+            });
+          });
+        });
+      });
+    });
+  },
+  'POST /admin/tournaments/{id}/dispute.php': function (req, res, body, raw, query, id) {
+    return requireAdmin(req, res, 'tournaments').then(function (a) {
+      if (!a) { return; }
+      var matchId = String(body.match_id || '');
+      var note = String(body.note || '').trim();
+      if (!matchId) { return errJson(res, 400, 'match_id is required'); }
+      return dbGet('/tournaments/' + safeKey(id)).then(function (t) {
+        if (!t) { return errJson(res, 404, 'Tournament not found'); }
+        return dbGet('/bracket_matches/' + safeKey(matchId)).then(function (m) {
+          if (!m || m.tournament_id !== t.id) { return errJson(res, 404, 'Bracket match not found'); }
+          return dbPatch('/bracket_matches/' + m.id,
+            { status: 'disputed', dispute_note: note, disputed_by: a.username }).then(function () {
+            audit('admin.tournament_dispute', a.id, 'tournament ' + t.name + ' match ' + m.id + ' disputed: ' + note);
+            return dbGet('/bracket_matches/' + m.id).then(function (nm) {
+              ok(res, { match: nm, message: 'Match marked disputed' });
+            });
+          });
+        });
+      });
+    });
+  },
+  'POST /admin/tournaments/{id}/resolve.php': function (req, res, body, raw, query, id) {
+    return requireAdmin(req, res, 'tournaments').then(function (a) {
+      if (!a) { return; }
+      if (a.role !== 'master') { return errJson(res, 403, 'Only master can resolve disputes'); }
+      var matchId = String(body.match_id || '');
+      var winner = String(body.winner || '');
+      var resolution = String(body.resolution || '').trim();
+      if (!matchId || !winner) { return errJson(res, 400, 'match_id and winner are required'); }
+      return dbGet('/tournaments/' + safeKey(id)).then(function (t) {
+        if (!t) { return errJson(res, 404, 'Tournament not found'); }
+        return dbGet('/bracket_matches/' + safeKey(matchId)).then(function (m) {
+          if (!m || m.tournament_id !== t.id) { return errJson(res, 404, 'Bracket match not found'); }
+          if (m.status !== 'disputed') {
+            return errJson(res, 400, 'Only a disputed match can be resolved');
+          }
+          if (winner !== m.team_a && winner !== m.team_b) {
+            return errJson(res, 400, 'winner must be one of the two teams');
+          }
+          var patch = { status: 'done', winner: winner, verified: true,
+            verified_by: a.username, resolution: resolution };
+          return dbPatch('/bracket_matches/' + m.id, patch).then(function () {
+            var nm = clone(m);
+            for (var k in patch) { nm[k] = patch[k]; }
+            return advanceTournamentWinner(t, nm).then(function () {
+              audit('admin.tournament_resolve', a.id, 'tournament ' + t.name + ' match ' + m.id + ' resolved, winner ' + winner + ': ' + resolution);
+              return dbGet('/bracket_matches/' + m.id).then(function (fm) {
+                ok(res, { match: fm, message: 'Dispute resolved — winner advanced' });
+              });
+            });
+          });
+        });
+      });
+    });
+  },
+  'POST /admin/tournaments/{id}/stage.php': function (req, res, body, raw, query, id) {
+    return requireAdmin(req, res, 'tournaments').then(function (a) {
+      if (!a) { return; }
+      var status = String(body.status || '');
+      if (status !== 'live' && status !== 'completed') {
+        return errJson(res, 400, 'status must be live or completed');
+      }
+      return dbGet('/tournaments/' + safeKey(id)).then(function (t) {
+        if (!t) { return errJson(res, 404, 'Tournament not found'); }
+        if (status === 'completed') {
+          return dbList('/bracket_matches').then(function (all) {
+            var open = all.filter(function (x) {
+              return x.tournament_id === t.id && (x.status === 'pending' || x.status === 'disputed');
+            });
+            if (open.length) {
+              return errJson(res, 400, 'Cannot complete: ' + open.length + ' bracket match(es) still pending/disputed');
+            }
+            return dbPatch('/tournaments/' + t.id, { status: 'completed' }).then(function () {
+              audit('admin.tournament_stage', a.id, 'tournament ' + t.name + ' completed');
+              ok(res, { message: 'Tournament completed' });
+            });
+          });
+        }
+        return dbPatch('/tournaments/' + t.id, { status: 'live' }).then(function () {
+          audit('admin.tournament_stage', a.id, 'tournament ' + t.name + ' set live');
+          ok(res, { message: 'Tournament is live' });
+        });
+      });
+    });
+  },
+  'GET /admin/tournaments/{id}/analytics.php': function (req, res, body, raw, query, id) {
+    return requireAdmin(req, res, 'tournaments').then(function (a) {
+      if (!a) { return; }
+      return dbGet('/tournaments/' + safeKey(id)).then(function (t) {
+        if (!t) { return errJson(res, 404, 'Tournament not found'); }
+        return Promise.all([dbList('/bracket_matches'), dbList('/tournament_teams')]).then(function (r) {
+          var done = r[0].filter(function (x) {
+            return x.tournament_id === t.id && x.status === 'done';
+          });
+          var teams = r[1].filter(function (x) { return x.tournament_id === t.id; });
+          var byTeam = {};
+          teams.forEach(function (tm) {
+            byTeam[tm.team_name] = { team: tm.team_name, wins: 0, losses: 0, win_rate: 0 };
+          });
+          done.forEach(function (m) {
+            [m.team_a, m.team_b].forEach(function (tm) {
+              if (tm && !byTeam[tm]) { byTeam[tm] = { team: tm, wins: 0, losses: 0, win_rate: 0 }; }
+            });
+            if (m.winner && byTeam[m.winner]) { byTeam[m.winner].wins++; }
+            var loser = m.winner === m.team_a ? m.team_b : m.team_a;
+            if (loser && byTeam[loser]) { byTeam[loser].losses++; }
+          });
+          var winRates = Object.keys(byTeam).map(function (k) {
+            var row = byTeam[k];
+            var played = row.wins + row.losses;
+            row.win_rate = played > 0 ? Math.round(row.wins / played * 100) / 100 : 0;
+            return row;
+          });
+          winRates.sort(function (x, y) { return y.wins - x.wins || y.win_rate - x.win_rate; });
+          ok(res, { matches_played: done.length, win_rates: winRates,
+            top_team: winRates.length && winRates[0].wins > 0 ? winRates[0].team : '' });
+        });
+      });
+    });
+  },
+
+  /* ================= v3.0 §4 — FINANCIAL INTELLIGENCE (perm 'finance') ================= */
+  'GET /admin/finance/intel.php': function (req, res) {
+    return requireAdmin(req, res, 'finance').then(function (a) {
+      if (!a) { return; }
+      return Promise.all([dbList('/deposits'), dbList('/withdrawals'),
+        dbList('/transactions')]).then(function (r) {
+        var deps = r[0], wds = r[1], txs = r[2];
+        var totals = financeAgg(deps, wds, txs);
+        var days = lastNDays(14);
+        var byDay = days.map(function (d) {
+          var depDay = sumAmt(deps, function (x) {
+            return x.status === 'approved' && String(x.created_at || '').slice(0, 10) === d;
+          });
+          var feeDay = 0, prizeDay = 0;
+          txs.forEach(function (t) {
+            if (String(t.created_at || '').slice(0, 10) !== d) { return; }
+            if (t.type === 'match_join') { feeDay += Math.abs(num(t.amount, 0)); }
+            if (t.type === 'prize' || t.type === 'leaderboard_prize') { prizeDay += num(t.amount, 0); }
+          });
+          var wdDay = sumAmt(wds, function (x) {
+            return x.status === 'approved' && String(x.created_at || '').slice(0, 10) === d;
+          });
+          var revenue = depDay + feeDay;
+          return { date: d, revenue: revenue, prizes: prizeDay, net: revenue - wdDay - prizeDay };
+        });
+        var methods = {};
+        deps.forEach(function (d) {
+          var m = d.method || 'unknown';
+          if (!methods[m]) { methods[m] = { method: m, approved: 0, rejected: 0, pending: 0, success_rate: 0 }; }
+          if (d.status === 'approved') { methods[m].approved++; }
+          else if (d.status === 'rejected') { methods[m].rejected++; }
+          else if (d.status === 'pending') { methods[m].pending++; }
+        });
+        var byMethod = Object.keys(methods).map(function (k) {
+          var row = methods[k];
+          var decided = row.approved + row.rejected;
+          row.success_rate = decided > 0 ? Math.round(row.approved / decided * 100) / 100 : 0;
+          return row;
+        });
+        var proc = function (list) {
+          var times = [];
+          list.forEach(function (x) {
+            if (x.status !== 'approved') { return; }
+            var c = Date.parse(String(x.created_at || ''));
+            var u = Date.parse(String(x.updated_at || ''));
+            if (!isNaN(c) && !isNaN(u) && u >= c) { times.push(u - c); }
+          });
+          if (!times.length) { return 0; }
+          return Math.round(times.reduce(function (x, y) { return x + y; }, 0) / times.length);
+        };
+        var risks = [];
+        deps.forEach(function (d) {
+          if (num(d.amount, 0) >= 10000) {
+            risks.push({ type: 'large_amount', text: 'Large deposit ৳' + num(d.amount, 0) + ' from ' + (d.username || d.user_id || ''),
+              ref: d.id, amount: num(d.amount, 0), at: d.created_at || '' });
+          }
+          if (num(d.amount, 0) >= 5000 && (num(d.amount, 0) === 5000 || num(d.amount, 0) === 10000)) {
+            risks.push({ type: 'round_amount', text: 'Round-number deposit ৳' + num(d.amount, 0) + ' from ' + (d.username || d.user_id || ''),
+              ref: d.id, amount: num(d.amount, 0), at: d.created_at || '' });
+          }
+        });
+        var byUserHour = {};
+        deps.forEach(function (d) {
+          var c = Date.parse(String(d.created_at || ''));
+          if (isNaN(c)) { return; }
+          var key = d.user_id + '|' + Math.floor(c / 3600000);
+          if (!byUserHour[key]) { byUserHour[key] = { user: d.user_id, username: d.username || '', count: 0, at: d.created_at }; }
+          byUserHour[key].count++;
+        });
+        Object.keys(byUserHour).forEach(function (k) {
+          var row = byUserHour[k];
+          if (row.count > 3) {
+            risks.push({ type: 'velocity', text: row.count + ' deposits in one hour by ' + (row.username || row.user),
+              ref: row.user, amount: 0, at: row.at || '' });
+          }
+        });
+        var txnCounts = {};
+        deps.forEach(function (d) {
+          var key = String(d.txnid || '').toUpperCase();
+          if (!key) { return; }
+          if (!txnCounts[key]) { txnCounts[key] = { trxid: key, count: 0, deposit_ids: [] }; }
+          txnCounts[key].count++;
+          txnCounts[key].deposit_ids.push(d.id);
+        });
+        var duplicates = Object.keys(txnCounts).map(function (k) { return txnCounts[k]; })
+          .filter(function (x) { return x.count >= 2; });
+        var refunds = txs.filter(function (t) { return t.type === 'refund'; });
+        refunds.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        refunds = refunds.slice(0, 20);
+        var weekNet = function (daysBack) {
+          var from = Date.now() - daysBack * 24 * 3600 * 1000;
+          var to = Date.now() - (daysBack - 7) * 24 * 3600 * 1000;
+          var inWin = function (x) {
+            var c = Date.parse(String(x.created_at || ''));
+            return c >= from && c < to;
+          };
+          var d7 = deps.filter(inWin), w7 = wds.filter(inWin), t7 = txs.filter(inWin);
+          return financeAgg(d7, w7, t7).net;
+        };
+        var thisWeek = weekNet(7), lastWeek = weekNet(14);
+        var delta = lastWeek !== 0 ? Math.round((thisWeek - lastWeek) / Math.abs(lastWeek) * 10000) / 100 : 0;
+        ok(res, { totals: totals, by_day: byDay, by_method: byMethod,
+          processing: { avg_deposit_approve_ms: proc(deps), avg_withdraw_approve_ms: proc(wds) },
+          risks: risks, duplicates: duplicates, refunds: refunds,
+          trend: { this_week_net: thisWeek, last_week_net: lastWeek, delta_pct: delta } });
+      });
+    });
+  },
+  'POST /admin/finance/close.php': function (req, res, body) {
+    return requireAdmin(req, res, 'finance').then(function (a) {
+      if (!a) { return; }
+      var date = String(body.date || dateStr(new Date()));
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        return errJson(res, 400, 'date must be YYYY-MM-DD');
+      }
+      return dbGet('/daily_closings/' + date).then(function (existing) {
+        if (existing) {
+          return errJson(res, 400, 'A closing already exists for ' + date + ' (append-only)');
+        }
+        return Promise.all([dbList('/deposits'), dbList('/withdrawals'),
+          dbList('/transactions')]).then(function (r) {
+          var deps = r[0], wds = r[1], txs = r[2];
+          var dayDeps = deps.filter(function (x) { return String(x.created_at || '').slice(0, 10) === date; });
+          var dayWds = wds.filter(function (x) { return String(x.created_at || '').slice(0, 10) === date; });
+          var dayTxs = txs.filter(function (x) { return String(x.created_at || '').slice(0, 10) === date; });
+          var agg = financeAgg(dayDeps, dayWds, dayTxs);
+          var row = { date: date, deposits_approved_sum: agg.deposits_approved_sum,
+            deposits_count: dayDeps.length,
+            deposits_approved_count: dayDeps.filter(function (x) { return x.status === 'approved'; }).length,
+            deposits_pending_count: agg.deposits_pending_count,
+            withdrawals_approved_sum: agg.withdrawals_approved_sum,
+            withdrawals_count: dayWds.length,
+            entry_fees_sum: agg.entry_fees_sum, prizes_paid_sum: agg.prizes_paid_sum,
+            net: agg.net, created_at: iso(), created_by: a.username };
+          return dbPut('/daily_closings/' + date, row).then(function () {
+            audit2('admin.finance_close', a.id, 'daily closing ' + date + ' net=' + row.net, null, row);
+            ok(res, { closing: row, message: 'Day closed for ' + date });
+          });
+        });
+      });
+    });
+  },
+  'GET /admin/finance/ledger.php': function (req, res, body, raw, query) {
+    return requireAdmin(req, res, 'finance').then(function (a) {
+      if (!a) { return; }
+      var limit = Math.max(1, Math.min(500, int((query && query.limit) || 100, 100)));
+      return dbList('/transactions').then(function (list) {
+        if (query.user_id) { list = list.filter(function (t) { return String(t.user_id) === String(query.user_id); }); }
+        if (query.type) { list = list.filter(function (t) { return t.type === query.type; }); }
+        if (query.from) { list = list.filter(function (t) { return String(t.created_at || '').slice(0, 10) >= String(query.from); }); }
+        if (query.to) { list = list.filter(function (t) { return String(t.created_at || '').slice(0, 10) <= String(query.to); }); }
+        list.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        ok(res, { transactions: list.slice(0, limit), total: list.length });
+      });
+    });
+  },
+  'GET /admin/finance/closings.php': function (req, res) {
+    return requireAdmin(req, res, 'finance').then(function (a) {
+      if (!a) { return; }
+      return dbList('/daily_closings').then(function (list) {
+        list.sort(function (x, y) { return String(y.date || '').localeCompare(String(x.date || '')); });
+        ok(res, { closings: list.slice(0, 30) });
+      });
+    });
+  },
+
+  /* ================= v3.0 §5 — SECURITY CENTER (perm 'security') ================= */
+  'GET /admin/security/overview.php': function (req, res) {
+    return requireAdmin(req, res, 'security').then(function (a) {
+      if (!a) { return; }
+      return Promise.all([dbList('/security_events'), dbList('/sessions'),
+        dbList('/admins'), dbList('/admin_sessions'), dbList('/logs'),
+        dbList('/users')]).then(function (r) {
+        var secs = r[0], sess = r[1], admins = r[2], asess = r[3], logs = r[4], users = r[5];
+        var now = Date.now();
+        var failed24 = secs.filter(function (s) {
+          return s.type === 'failed_login' && Date.parse(String(s.created_at || '')) > now - 24 * 3600 * 1000;
+        }).length;
+        var failed7d = lastNDays(7).map(function (d) {
+          return { date: d, count: secs.filter(function (s) {
+            return s.type === 'failed_login' && String(s.created_at || '').slice(0, 10) === d;
+          }).length };
+        });
+        var suspicious = secs.filter(function (s) {
+          return ['suspicious_login', 'hmac_fail', 'unauthorized'].indexOf(s.type) >= 0;
+        });
+        suspicious.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        var concMap = {};
+        sess.forEach(function (s) {
+          if (s.expires_at && s.expires_at < now) { return; }
+          if (!s.user_id) { return; }
+          if (!concMap[s.user_id]) { concMap[s.user_id] = { user_id: s.user_id, username: '', count: 0 }; }
+          concMap[s.user_id].count++;
+        });
+        var userById = {};
+        users.forEach(function (u) { userById[u.id] = u.username || ''; });
+        var concurrent = Object.keys(concMap).map(function (k) {
+          var row = concMap[k];
+          row.username = userById[row.user_id] || '';
+          return row;
+        }).filter(function (x) { return x.count > 1; });
+        var adminRows = admins.map(function (ad) {
+          var lastLogin = '';
+          logs.forEach(function (l) {
+            if (l.action === 'admin.login' && l.actor === ad.id && String(l.created_at || '') > lastLogin) {
+              lastLogin = l.created_at;
+            }
+          });
+          if (!lastLogin) {
+            asess.forEach(function (s) {
+              if (s.admin_id === ad.id && String(s.created_at || '') > lastLogin) { lastLogin = s.created_at; }
+            });
+          }
+          return { id: ad.id, username: ad.username, role: ad.role, last_login_at: lastLogin };
+        });
+        var incidents = secs.slice();
+        incidents.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        ok(res, { failed_logins_24h: failed24, failed_logins_7d: failed7d,
+          suspicious: suspicious.slice(0, 50), concurrent_sessions: concurrent,
+          admins: adminRows, incidents: incidents.slice(0, 100) });
+      });
+    });
+  },
+  'GET /admin/security/events.php': function (req, res, body, raw, query) {
+    return requireAdmin(req, res, 'security').then(function (a) {
+      if (!a) { return; }
+      var limit = Math.max(1, Math.min(500, int((query && query.limit) || 100, 100)));
+      return dbList('/security_events').then(function (list) {
+        if (query.type) { list = list.filter(function (x) { return x.type === query.type; }); }
+        list.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        ok(res, { events: list.slice(0, limit), total: list.length });
+      });
+    });
+  },
+
+  /* ================= v3.0 §6 — WORKFLOW AUTOMATION (perm 'automation') ================= */
+  'GET /admin/automations.php': function (req, res) {
+    return requireAdmin(req, res, 'automation').then(function (a) {
+      if (!a) { return; }
+      return dbList('/automations').then(function (list) {
+        list.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        ok(res, { automations: list, total: list.length });
+      });
+    });
+  },
+  'POST /admin/automations.php': function (req, res, body) {
+    return requireAdmin(req, res, 'automation').then(function (a) {
+      if (!a) { return; }
+      var name = String(body.name || '').trim();
+      var trigger = String(body.trigger || '');
+      var action = String(body.action || '');
+      var triggers = ['deposit_pending_hours', 'withdrawal_pending', 'new_user', 'match_starting', 'daily_report'];
+      var actions = ['notify', 'create_task', 'alert'];
+      if (!name) { return errJson(res, 400, 'name is required'); }
+      if (triggers.indexOf(trigger) < 0) {
+        return errJson(res, 400, 'trigger must be one of: ' + triggers.join(', '));
+      }
+      if (actions.indexOf(action) < 0) {
+        return errJson(res, 400, 'action must be one of: ' + actions.join(', '));
+      }
+      if (body.condition !== undefined && !isObj(body.condition)) {
+        return errJson(res, 400, 'condition must be an object');
+      }
+      var id = uid('auto');
+      var row = { id: id, name: name, trigger: trigger,
+        condition: body.condition || {}, action: action,
+        enabled: body.enabled !== false, created_at: iso(), created_by: a.username };
+      return dbPut('/automations/' + id, row).then(function () {
+        audit('admin.automation_create', a.id, 'automation ' + name + ' (' + trigger + ' -> ' + action + ')');
+        ok(res, { automation: row, message: 'Automation created' });
+      });
+    });
+  },
+  'POST /admin/automations/{id}.php': function (req, res, body, raw, query, id) {
+    return requireAdmin(req, res, 'automation').then(function (a) {
+      if (!a) { return; }
+      return dbGet('/automations/' + safeKey(id)).then(function (row) {
+        if (!row) { return errJson(res, 404, 'Automation not found'); }
+        var patch = {};
+        if (body.name !== undefined) { patch.name = String(body.name); }
+        if (body.trigger !== undefined) {
+          var triggers = ['deposit_pending_hours', 'withdrawal_pending', 'new_user', 'match_starting', 'daily_report'];
+          if (triggers.indexOf(String(body.trigger)) < 0) {
+            return errJson(res, 400, 'trigger must be one of: ' + triggers.join(', '));
+          }
+          patch.trigger = String(body.trigger);
+        }
+        if (body.action !== undefined) {
+          var actions = ['notify', 'create_task', 'alert'];
+          if (actions.indexOf(String(body.action)) < 0) {
+            return errJson(res, 400, 'action must be one of: ' + actions.join(', '));
+          }
+          patch.action = String(body.action);
+        }
+        if (body.condition !== undefined) {
+          if (!isObj(body.condition)) { return errJson(res, 400, 'condition must be an object'); }
+          patch.condition = body.condition;
+        }
+        if (body.enabled !== undefined) { patch.enabled = !!body.enabled; }
+        if (!Object.keys(patch).length) { return errJson(res, 400, 'Nothing to update'); }
+        return dbPatch('/automations/' + row.id, patch).then(function () {
+          audit('admin.automation_edit', a.id, 'automation ' + row.id + ' updated');
+          return dbGet('/automations/' + row.id).then(function (nr) {
+            ok(res, { automation: nr, message: 'Automation updated' });
+          });
+        });
+      });
+    });
+  },
+  'DELETE /admin/automations/{id}.php': function (req, res, body, raw, query, id) {
+    return requireAdmin(req, res, 'automation').then(function (a) {
+      if (!a) { return; }
+      return dbGet('/automations/' + safeKey(id)).then(function (row) {
+        if (!row) { return errJson(res, 404, 'Automation not found'); }
+        return dbDelete('/automations/' + safeKey(id)).then(function () {
+          audit('admin.automation_delete', a.id, 'automation ' + row.name + ' deleted');
+          ok(res, { message: 'Automation deleted' });
+        });
+      });
+    });
+  },
+  /* GET /admin/automation/tick.php?key= — NOT admin-authenticated; the
+   * shared key comes from env KBD_AUTOMATION_KEY. If the env var is
+   * unset (or the key is wrong) the endpoint answers 503 and never
+   * runs — it must never be open. Idempotent per (rule, entity) within
+   * 1h via /automation_runs. */
+  'GET /admin/automation/tick.php': function (req, res, body, raw, query) {
+    var tickKey = process.env.KBD_AUTOMATION_KEY || '';
+    if (!tickKey || String((query && query.key) || '') !== tickKey) {
+      return errJson(res, 503, 'Automation tick is not available');
+    }
+    var now = Date.now();
+    return Promise.all([dbList('/automations'), dbList('/automation_runs'),
+      dbList('/deposits'), dbList('/withdrawals'), dbList('/users'),
+      dbList('/matches')]).then(function (r) {
+      var rules = r[0].filter(function (x) { return x.enabled !== false; });
+      var runs = r[1], deps = r[2], wds = r[3], users = r[4], matches = r[5];
+      var ran = [];
+      var created = { notifications: 0, tasks: 0, alerts: 0 };
+      /* Entities already acted on for this rule within the last hour. */
+      var seenFor = function (ruleId) {
+        var set = {};
+        runs.forEach(function (run) {
+          if (run.rule !== ruleId) { return; }
+          if (Date.parse(String(run.at || '')) < now - 3600 * 1000) { return; }
+          var ents = (run.details && run.details.entities) || [];
+          ents.forEach(function (e) { set[e] = true; });
+        });
+        return set;
+      };
+      var doAction = function (rule, entity, userId, title, text) {
+        var jobs = [];
+        if (rule.action === 'notify') {
+          jobs.push(writeNotification(userId || 'all', 'announcements', title, text)
+            .then(function () { created.notifications++; }));
+        } else if (rule.action === 'create_task') {
+          var tid = uid('tsk');
+          var task = { id: tid, title: title, detail: text, assignees: [],
+            priority: 'normal', status: 'open', due_at: '',
+            checklist: [], comments: [], progress: 0,
+            created_by: 'automation', created_at: iso(), updated_at: iso() };
+          jobs.push(dbPut('/admin_tasks/' + tid, task).then(function () { created.tasks++; }));
+        } else if (rule.action === 'alert') {
+          jobs.push((function () {
+            securityEvent('automation_alert', 'automation', title + ' — ' + text);
+            created.alerts++;
+            return Promise.resolve();
+          })());
+        }
+        return Promise.all(jobs);
+      };
+      var chain = Promise.resolve();
+      rules.forEach(function (rule) {
+        chain = chain.then(function () {
+          var seen = seenFor(rule.id);
+          var cond = rule.condition || {};
+          var entities = [];
+          var evalP = Promise.resolve();
+          if (rule.trigger === 'deposit_pending_hours') {
+            var hours = num(cond.hours, 2);
+            deps.forEach(function (d) {
+              if (d.status !== 'pending') { return; }
+              if (Date.parse(String(d.created_at || '')) > now - hours * 3600 * 1000) { return; }
+              if (seen[d.id]) { return; }
+              entities.push({ entity: d.id, userId: d.user_id,
+                title: 'Deposit pending over ' + hours + 'h',
+                text: 'Deposit ৳' + num(d.amount, 0) + ' from ' + (d.username || d.user_id || '') + ' (TxnID ' + (d.txnid || '') + ') has been pending for over ' + hours + ' hour(s).' });
+            });
+          } else if (rule.trigger === 'withdrawal_pending') {
+            var whours = num(cond.hours, 2);
+            wds.forEach(function (w) {
+              if (w.status !== 'pending') { return; }
+              if (Date.parse(String(w.created_at || '')) > now - whours * 3600 * 1000) { return; }
+              if (seen[w.id]) { return; }
+              entities.push({ entity: w.id, userId: w.user_id,
+                title: 'Withdrawal pending over ' + whours + 'h',
+                text: 'Withdrawal ৳' + num(w.amount, 0) + ' by ' + (w.username || w.user_id || '') + ' via ' + (w.method || '') + ' has been pending for over ' + whours + ' hour(s).' });
+            });
+          } else if (rule.trigger === 'new_user') {
+            var nhours = num(cond.hours, 1);
+            users.forEach(function (u) {
+              if (Date.parse(String(u.created_at || '')) < now - nhours * 3600 * 1000) { return; }
+              if (seen[u.id]) { return; }
+              entities.push({ entity: u.id, userId: 'all',
+                title: 'New user: ' + u.username,
+                text: 'User ' + u.username + ' registered' + (u.phone ? ' (' + u.phone + ')' : '') + '.' });
+            });
+          } else if (rule.trigger === 'match_starting') {
+            var mins = num(cond.minutes, 60);
+            matches.forEach(function (m) {
+              if (m.status !== 'upcoming') { return; }
+              var start = parseMatchTime(m.timeanddate || '');
+              if (isNaN(start)) { return; }
+              if (start < now || start > now + mins * 60 * 1000) { return; }
+              if (seen[m.id]) { return; }
+              entities.push({ entity: m.id, userId: 'all',
+                title: 'Match starting soon: ' + (m.matchtitle || m.title || m.matchno || ''),
+                text: 'Match ' + (m.matchtitle || m.title || '') + ' (' + (m.matchno || '') + ') starts at ' + (m.timeanddate || '') + '.' });
+            });
+          } else if (rule.trigger === 'daily_report') {
+            var dayKey = dateStr(new Date());
+            if (seen[dayKey]) { return Promise.resolve(); }
+            evalP = dailySummaryData().then(function (ds) {
+              var s = ds.summary;
+              var text = 'New users 24h: ' + s.new_users_24h + ' | Deposits 24h: ৳' + s.deposits_sum_24h +
+                ' | Withdrawals 24h: ৳' + s.withdrawals_sum_24h + ' | Pending deposits: ' + s.pending_deposits +
+                ' | Pending withdrawals: ' + s.pending_withdrawals + ' | Active matches: ' + s.active_matches +
+                ' | Revenue 7d: ৳' + s.revenue_7d + ' | Net 7d: ৳' + s.net_7d + '.' +
+                (ds.anomalies.length ? ' Anomalies: ' + ds.anomalies.map(function (x) { return x.text; }).join(' ') : '');
+              entities.push({ entity: dayKey, userId: 'all',
+                title: 'KBD Daily Report — ' + dayKey, text: text });
+            });
+          }
+          return evalP.then(function () {
+            if (!entities.length) { return; }
+            var jobs = entities.map(function (e) {
+              return doAction(rule, e.entity, e.userId, e.title, e.text);
+            });
+            return Promise.all(jobs).then(function () {
+              ran.push(rule.id);
+              var rid = uid('run');
+              return dbPut('/automation_runs/' + rid, { id: rid, at: iso(), rule: rule.id,
+                result: 'ok', details: { trigger: rule.trigger, action: rule.action,
+                  entities: entities.map(function (e) { return e.entity; }) } });
+            });
+          });
+        });
+      });
+      return chain.then(function () {
+        ok(res, { ran: ran, created: created });
+      });
+    });
+  },
+  'GET /admin/automation/runs.php': function (req, res, body, raw, query) {
+    return requireAdmin(req, res, 'automation').then(function (a) {
+      if (!a) { return; }
+      var limit = Math.max(1, Math.min(500, int((query && query.limit) || 100, 100)));
+      return dbList('/automation_runs').then(function (list) {
+        list.sort(function (x, y) { return String(y.at || '').localeCompare(String(x.at || '')); });
+        ok(res, { runs: list.slice(0, limit), total: list.length });
+      });
+    });
+  },
+
+  /* ================= v3.0 §7 — SUPPORT ANALYTICS + TEMPLATES (perm 'support') ================= */
+  'GET /admin/tickets/analytics.php': function (req, res) {
+    return requireAdmin(req, res, 'support').then(function (a) {
+      if (!a) { return; }
+      return dbList('/tickets').then(function (list) {
+        var now = Date.now();
+        var open = list.filter(function (t) { return t.status === 'open'; }).length;
+        var inProg = list.filter(function (t) { return t.status === 'in_progress'; }).length;
+        var resolved7d = list.filter(function (t) {
+          return t.status === 'resolved' &&
+            Date.parse(String(t.resolved_at || '')) > now - 7 * 24 * 3600 * 1000;
+        }).length;
+        var frTimes = [], resTimes = [];
+        list.forEach(function (t) {
+          var c = Date.parse(String(t.created_at || ''));
+          if (t.first_response_at && !isNaN(c)) {
+            frTimes.push(Date.parse(String(t.first_response_at)) - c);
+          }
+          if (t.resolved_at && !isNaN(c)) {
+            resTimes.push(Date.parse(String(t.resolved_at)) - c);
+          }
+        });
+        var avg = function (arr) {
+          if (!arr.length) { return 0; }
+          return Math.round(arr.reduce(function (x, y) { return x + y; }, 0) / arr.length / 60000);
+        };
+        /* SLA: first response 24h, resolution 72h. Overdue = open ticket
+         * older than SLA without first_response_at (or unresolved past 72h). */
+        var overdue = list.filter(function (t) {
+          if (t.status === 'resolved' || t.status === 'closed') { return false; }
+          var c = Date.parse(String(t.created_at || ''));
+          if (isNaN(c)) { return false; }
+          if (!t.first_response_at && now - c > 24 * 3600 * 1000) { return true; }
+          if (now - c > 72 * 3600 * 1000) { return true; }
+          return false;
+        });
+        var byAgentMap = {};
+        list.forEach(function (t) {
+          var ag = t.assignee || '(unassigned)';
+          if (!byAgentMap[ag]) { byAgentMap[ag] = { assignee: ag, open: 0, resolved: 0 }; }
+          if (t.status === 'open' || t.status === 'in_progress') { byAgentMap[ag].open++; }
+          if (t.status === 'resolved' || t.status === 'closed') { byAgentMap[ag].resolved++; }
+        });
+        var byAgent = Object.keys(byAgentMap).map(function (k) { return byAgentMap[k]; });
+        ok(res, { open: open, in_progress: inProg, resolved_7d: resolved7d,
+          avg_first_response_min: avg(frTimes), avg_resolve_min: avg(resTimes),
+          overdue: overdue, by_agent: byAgent });
+      });
+    });
+  },
+  'GET /admin/support/templates.php': function (req, res) {
+    return requireAdmin(req, res, 'support').then(function (a) {
+      if (!a) { return; }
+      return dbList('/support_templates').then(function (list) {
+        list.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        ok(res, { templates: list, total: list.length });
+      });
+    });
+  },
+  'POST /admin/support/templates.php': function (req, res, body) {
+    return requireAdmin(req, res, 'support').then(function (a) {
+      if (!a) { return; }
+      var title = String(body.title || '').trim();
+      var text = String(body.body || '').trim();
+      if (!title || !text) { return errJson(res, 400, 'title and body are required'); }
+      var id = uid('tpl');
+      var row = { id: id, title: title, body: text,
+        created_at: iso(), created_by: a.username };
+      return dbPut('/support_templates/' + id, row).then(function () {
+        audit('admin.support_template_create', a.id, 'template ' + title);
+        ok(res, { template: row, message: 'Template created' });
+      });
+    });
+  },
+  'DELETE /admin/support/templates/{id}.php': function (req, res, body, raw, query, id) {
+    return requireAdmin(req, res, 'support').then(function (a) {
+      if (!a) { return; }
+      return dbGet('/support_templates/' + safeKey(id)).then(function (row) {
+        if (!row) { return errJson(res, 404, 'Template not found'); }
+        return dbDelete('/support_templates/' + safeKey(id)).then(function () {
+          audit('admin.support_template_delete', a.id, 'template ' + (row.title || id) + ' deleted');
+          ok(res, { message: 'Template deleted' });
+        });
+      });
+    });
+  },
+
+  /* ================= v3.0 §9 — TASK MANAGER (perm 'tasks') ================= */
+  'GET /admin/tasks.php': function (req, res, body, raw, query) {
+    return requireAdmin(req, res, 'tasks').then(function (a) {
+      if (!a) { return; }
+      var limit = Math.max(1, Math.min(500, int((query && query.limit) || 100, 100)));
+      return dbList('/admin_tasks').then(function (list) {
+        if (query.assignee) {
+          list = list.filter(function (t) { return (t.assignees || []).indexOf(query.assignee) >= 0; });
+        }
+        if (query.status) { list = list.filter(function (t) { return t.status === query.status; }); }
+        list.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        ok(res, { tasks: list.slice(0, limit), total: list.length });
+      });
+    });
+  },
+  'POST /admin/tasks.php': function (req, res, body) {
+    return requireAdmin(req, res, 'tasks').then(function (a) {
+      if (!a) { return; }
+      var title = String(body.title || '').trim();
+      if (!title) { return errJson(res, 400, 'title is required'); }
+      var priority = String(body.priority || 'normal');
+      if (['low', 'normal', 'high'].indexOf(priority) < 0) {
+        return errJson(res, 400, 'priority must be low, normal or high');
+      }
+      var checklist = [];
+      (Array.isArray(body.checklist) ? body.checklist : []).forEach(function (c) {
+        var text = typeof c === 'string' ? c : String(c.text || '');
+        if (text) { checklist.push({ text: text, done: false }); }
+      });
+      var id = uid('tsk');
+      var task = { id: id, title: title, detail: String(body.detail || ''),
+        assignees: Array.isArray(body.assignees) ? body.assignees.map(String) : [],
+        priority: priority, status: 'open', due_at: String(body.due_at || ''),
+        checklist: checklist, comments: [], progress: 0,
+        created_by: a.username, created_at: iso(), updated_at: iso() };
+      return dbPut('/admin_tasks/' + id, task).then(function () {
+        audit('admin.task_create', a.id, 'task ' + title);
+        ok(res, { task: task, message: 'Task created' });
+      });
+    });
+  },
+  'POST /admin/tasks/{id}.php': function (req, res, body, raw, query, id) {
+    return requireAdmin(req, res, 'tasks').then(function (a) {
+      if (!a) { return; }
+      var action = String(body.action || '');
+      return dbGet('/admin_tasks/' + safeKey(id)).then(function (t) {
+        if (!t) { return errJson(res, 404, 'Task not found'); }
+        var patch = { updated_at: iso() };
+        var progressOf = function (list) {
+          if (!list.length) { return 0; }
+          var done = list.filter(function (c) { return c.done; }).length;
+          return Math.round(done / list.length * 100);
+        };
+        if (action === 'status') {
+          var st = String(body.status || '');
+          if (['open', 'in_progress', 'done'].indexOf(st) < 0) {
+            return errJson(res, 400, 'status must be open, in_progress or done');
+          }
+          patch.status = st;
+        } else if (action === 'check') {
+          var idx = int(body.index, -1);
+          var list = Array.isArray(t.checklist) ? t.checklist.slice() : [];
+          if (idx < 0 || idx >= list.length) { return errJson(res, 400, 'index out of range'); }
+          list[idx].done = !!body.done;
+          patch.checklist = list;
+          patch.progress = progressOf(list);
+        } else if (action === 'comment') {
+          var text = String(body.text || '').trim();
+          if (!text) { return errJson(res, 400, 'text is required'); }
+          var comments = Array.isArray(t.comments) ? t.comments.slice() : [];
+          comments.push({ by: a.username, text: text, at: iso() });
+          patch.comments = comments;
+        } else if (action === 'assign') {
+          if (!Array.isArray(body.assignees)) { return errJson(res, 400, 'assignees array is required'); }
+          patch.assignees = body.assignees.map(String);
+        } else if (action === 'edit') {
+          if (body.title !== undefined) { patch.title = String(body.title); }
+          if (body.detail !== undefined) { patch.detail = String(body.detail); }
+          if (body.priority !== undefined) {
+            if (['low', 'normal', 'high'].indexOf(String(body.priority)) < 0) {
+              return errJson(res, 400, 'priority must be low, normal or high');
+            }
+            patch.priority = String(body.priority);
+          }
+          if (body.due_at !== undefined) { patch.due_at = String(body.due_at); }
+        } else {
+          return errJson(res, 400, 'Unknown action (status|check|comment|assign|edit)');
+        }
+        return dbPatch('/admin_tasks/' + t.id, patch).then(function () {
+          audit('admin.task_' + action, a.id, 'task ' + t.id + ' ' + action + ' by ' + a.username);
+          return dbGet('/admin_tasks/' + t.id).then(function (nt) {
+            ok(res, { task: nt, message: 'Task updated' });
+          });
+        });
+      });
+    });
+  },
+  'GET /admin/tasks/performance.php': function (req, res) {
+    return requireAdmin(req, res, 'tasks').then(function (a) {
+      if (!a) { return; }
+      return Promise.all([dbList('/admin_tasks'), dbList('/admins')]).then(function (r) {
+        var tasks = r[0], admins = r[1];
+        var now = Date.now();
+        var overdue = tasks.filter(function (t) {
+          return t.status !== 'done' && t.due_at && Date.parse(String(t.due_at)) < now;
+        });
+        var byAdmin = admins.map(function (ad) {
+          var mine = tasks.filter(function (t) { return (t.assignees || []).indexOf(ad.username) >= 0; });
+          return { username: ad.username, assigned: mine.length,
+            done: mine.filter(function (t) { return t.status === 'done'; }).length,
+            overdue: mine.filter(function (t) {
+              return t.status !== 'done' && t.due_at && Date.parse(String(t.due_at)) < now;
+            }).length };
+        });
+        ok(res, { by_admin: byAdmin, overdue: overdue });
+      });
+    });
+  },
+
+  /* ================= v3.0 §10 — DATA CENTER (perm 'datacenter') ================= */
+  'GET /admin/data/integrity.php': function (req, res) {
+    return requireAdmin(req, res, 'datacenter').then(function (a) {
+      if (!a) { return; }
+      return Promise.all([dbList('/participations'), dbList('/transactions'),
+        dbList('/matches'), dbList('/users'), dbGet('/users_by_name'),
+        dbGet('/users_by_email'), dbList('/deposits')]).then(function (r) {
+        var parts = r[0], txs = r[1], matches = r[2], users = r[3],
+          byName = r[4] || {}, byEmail = r[5] || {}, deps = r[6];
+        var matchIds = {}, userIds = {};
+        matches.forEach(function (m) { matchIds[m.id] = true; });
+        users.forEach(function (u) { userIds[u.id] = true; });
+        var orphanParts = parts.filter(function (p) {
+          return !matchIds[p.match_id] || !userIds[p.user_id];
+        }).slice(0, 50);
+        var orphanTxs = txs.filter(function (t) { return !userIds[t.user_id]; }).slice(0, 50);
+        var brokenName = Object.keys(byName).filter(function (k) {
+          return !(byName[k] && userIds[byName[k].uid]);
+        }).slice(0, 50);
+        var brokenEmail = Object.keys(byEmail).filter(function (k) {
+          return !(byEmail[k] && userIds[byEmail[k].uid]);
+        }).slice(0, 50);
+        var seenNames = {}, dupNames = [];
+        users.forEach(function (u) {
+          var n = String(u.username || '').toLowerCase();
+          if (!n) { return; }
+          if (seenNames[n]) { dupNames.push(n); }
+          seenNames[n] = true;
+        });
+        var seenEmails = {}, dupEmails = [];
+        users.forEach(function (u) {
+          var e = String(u.email || '').toLowerCase();
+          if (!e) { return; }
+          if (seenEmails[e]) { dupEmails.push(e); }
+          seenEmails[e] = true;
+        });
+        var txnCounts = {};
+        deps.forEach(function (d) {
+          var key = String(d.txnid || '').toUpperCase();
+          if (!key) { return; }
+          txnCounts[key] = (txnCounts[key] || 0) + 1;
+        });
+        var dupTrx = Object.keys(txnCounts).map(function (k) {
+          return { trxid: k, count: txnCounts[k] };
+        }).filter(function (x) { return x.count >= 2; });
+        ok(res, { orphans: { participations: orphanParts, transactions: orphanTxs },
+          broken_indexes: { users_by_name: brokenName, users_by_email: brokenEmail },
+          duplicate_usernames: dupNames, duplicate_emails: dupEmails,
+          duplicate_trxids: dupTrx });
+      });
+    });
+  },
+  'POST /admin/data/fix.php': function (req, res, body) {
+    return requireAdmin(req, res, 'datacenter').then(function (a) {
+      if (!a) { return; }
+      var kind = String(body.kind || '');
+      var key = String(body.key || '');
+      if (!key) { return errJson(res, 400, 'key is required'); }
+      if (kind === 'orphan_participation') {
+        /* Re-verify at execution time: the row must STILL be an orphan
+         * (its match_id or user_id gone) or the fix is refused. */
+        return dbGet('/participations/' + safeKey(key)).then(function (p) {
+          if (!p) { return errJson(res, 404, 'Participation not found'); }
+          return Promise.all([dbGet('/matches/' + safeKey(p.match_id || '')),
+            dbGet('/users/' + safeKey(p.user_id || ''))]).then(function (r) {
+            if (r[0] && r[1]) {
+              return errJson(res, 400, 'Refused: participation ' + key + ' is not an orphan (match and user both exist)');
+            }
+            return dbDelete('/participations/' + safeKey(key)).then(function () {
+              audit2('admin.data_fix', a.id, 'deleted orphan participation ' + key,
+                p, { id: key, deleted: true });
+              ok(res, { message: 'Orphan participation deleted', key: key });
+            });
+          });
+        });
+      }
+      if (kind === 'broken_index') {
+        /* key format: "users_by_name:<index-key>" or
+         * "users_by_email:<index-key>". The index entry must still point
+         * at a missing user or the fix is refused. */
+        var m = key.match(/^(users_by_name|users_by_email):(.+)$/);
+        if (!m) {
+          return errJson(res, 400, 'key must be users_by_name:<key> or users_by_email:<key>');
+        }
+        var coll = m[1], idxKey = m[2];
+        return dbGet('/' + coll + '/' + safeKey(idxKey)).then(function (entry) {
+          if (!entry || !entry.uid) { return errJson(res, 404, 'Index entry not found'); }
+          return dbGet('/users/' + safeKey(entry.uid)).then(function (u) {
+            if (u) {
+              return errJson(res, 400, 'Refused: index ' + key + ' points at an existing user');
+            }
+            return dbDelete('/' + coll + '/' + safeKey(idxKey)).then(function () {
+              audit2('admin.data_fix', a.id, 'deleted broken index ' + key,
+                entry, { key: key, deleted: true });
+              ok(res, { message: 'Broken index entry deleted', key: key });
+            });
+          });
+        });
+      }
+      return errJson(res, 400, 'kind must be orphan_participation or broken_index');
+    });
+  },
+  'GET /admin/data/export.php': function (req, res, body, raw, query) {
+    return requireAdmin(req, res, 'datacenter').then(function (a) {
+      if (!a) { return; }
+      var node = String((query && query.node) || '');
+      var format = String((query && query.format) || 'json');
+      var allowed = { users: '/users', matches: '/matches', deposits: '/deposits',
+        withdrawals: '/withdrawals', transactions: '/transactions',
+        participations: '/participations', notifications: '/notifications',
+        tickets: '/tickets', tournaments: '/tournaments' };
+      if (!allowed[node]) {
+        return errJson(res, 400, 'node must be one of: ' + Object.keys(allowed).join(', '));
+      }
+      if (format !== 'json' && format !== 'csv') {
+        return errJson(res, 400, 'format must be json or csv');
+      }
+      return dbList(allowed[node]).then(function (list) {
+        var rows = list.slice(0, 5000).map(function (r) {
+          var c = clone(r); delete c._key; delete c.password_hash; delete c.data;
+          return c;
+        });
+        var expId = uid('exp');
+        var rec = { id: expId, node: node, format: format, status: 'done',
+          rows: rows.length, created_at: iso(), created_by: a.username };
+        return dbPut('/data_exports/' + expId, rec).then(function () {
+          audit('admin.data_export', a.id, 'exported ' + node + ' (' + format + ', ' + rows.length + ' rows)');
+          if (format === 'csv') {
+            ok(res, { node: node, format: 'csv', csv: rowsToCsv(rows), rows: rows.length });
+          } else {
+            ok(res, { node: node, format: 'json', rows: rows });
+          }
+        });
+      });
+    });
+  },
+  'GET /admin/data/storage.php': function (req, res) {
+    return requireAdmin(req, res, 'datacenter').then(function (a) {
+      if (!a) { return; }
+      var nodes = ['users', 'matches', 'deposits', 'withdrawals', 'transactions',
+        'participations', 'notifications', 'tickets', 'tournaments',
+        'tournament_teams', 'bracket_matches', 'admin_tasks', 'automations',
+        'automation_runs', 'security_events', 'logs', 'banners', 'notices',
+        'results', 'push_devices', 'sessions', 'admin_sessions'];
+      var jobs = nodes.map(function (n) {
+        return dbList('/' + n).then(function (list) {
+          return { node: n, rows: list.length };
+        }).catch(function () { return { node: n, rows: 0 }; });
+      });
+      return Promise.all(jobs).then(function (out) {
+        var total = 0;
+        out.forEach(function (x) { total += x.rows; });
+        ok(res, { nodes: out, total_rows: total });
+      });
+    });
+  },
+  'GET /admin/data/history.php': function (req, res, body, raw, query) {
+    return requireAdmin(req, res, 'datacenter').then(function (a) {
+      if (!a) { return; }
+      var limit = Math.max(1, Math.min(500, int((query && query.limit) || 100, 100)));
+      return dbList('/logs').then(function (list) {
+        var prefixes = ['admin.', 'wallet.', 'match.', 'deposit.', 'withdraw.'];
+        list = list.filter(function (x) {
+          var act = String(x.action || '');
+          return prefixes.some(function (p) { return act.indexOf(p) === 0; });
+        });
+        list.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        ok(res, { logs: list.slice(0, limit), total: list.length });
+      });
+    });
+  },
+  'POST /admin/data/backup_record.php': function (req, res, body) {
+    return requireAdmin(req, res, 'datacenter').then(function (a) {
+      if (!a) { return; }
+      var name = String(body.name || '').trim();
+      if (!name) { return errJson(res, 400, 'name is required'); }
+      if (body.counts !== undefined && !isObj(body.counts)) {
+        return errJson(res, 400, 'counts must be an object');
+      }
+      var id = uid('bkp');
+      var row = { id: id, name: name, counts: body.counts || {},
+        created_at: iso(), created_by: a.username };
+      return dbPut('/backup_records/' + id, row).then(function () {
+        audit('admin.backup_record', a.id, 'backup recorded: ' + name);
+        ok(res, { record: row, message: 'Backup recorded' });
+      });
+    });
+  },
+  'GET /admin/data/backup_records.php': function (req, res) {
+    return requireAdmin(req, res, 'datacenter').then(function (a) {
+      if (!a) { return; }
+      return dbList('/backup_records').then(function (list) {
+        list.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        ok(res, { records: list, total: list.length });
+      });
+    });
+  },
+  'POST /admin/data/restore_preview.php': function (req, res, body) {
+    return requireAdmin(req, res, 'datacenter').then(function (a) {
+      if (!a) { return; }
+      /* NEVER writes anything — parses the supplied backup JSON and
+       * reports what a restore WOULD do. */
+      var backup = body.backup_json;
+      if (typeof backup === 'string') {
+        try { backup = JSON.parse(backup); }
+        catch (e) { return errJson(res, 400, 'backup_json is not valid JSON'); }
+      }
+      if (!isObj(backup)) { return errJson(res, 400, 'backup_json object is required'); }
+      var collections = { banners: '/banners', notices: '/notices' };
+      var jobs = [];
+      var result = { would_add: 0, would_update: 0, would_skip: 0, sample: [] };
+      Object.keys(collections).forEach(function (coll) {
+        var items = backup[coll];
+        if (!Array.isArray(items)) { return; }
+        jobs.push(dbList(collections[coll]).then(function (live) {
+          var liveIds = {};
+          live.forEach(function (x) { liveIds[x.id] = true; });
+          items.forEach(function (item) {
+            var id = String(item.id || '');
+            if (!id) { result.would_skip++; return; }
+            if (liveIds[id]) { result.would_update++; }
+            else { result.would_add++; }
+            if (result.sample.length < 10) {
+              result.sample.push({ collection: coll, id: id,
+                action: liveIds[id] ? 'update' : 'add' });
+            }
+          });
+        }));
+      });
+      if (isObj(backup.settings)) {
+        jobs.push(getSettings().then(function (cur) {
+          Object.keys(backup.settings).forEach(function (k) {
+            if (JSON.stringify(cur[k]) === JSON.stringify(backup.settings[k])) {
+              result.would_skip++;
+            } else {
+              result.would_update++;
+              if (result.sample.length < 10) {
+                result.sample.push({ collection: 'settings', id: k, action: 'update' });
+              }
+            }
+          });
+        }));
+      }
+      return Promise.all(jobs).then(function () {
+        ok(res, result);
+      });
+    });
+  },
+
+  /* ================= v3.0 §11 — AUDIT CENTER (perm 'audit') ================= */
+  'GET /admin/audit.php': function (req, res, body, raw, query) {
+    return requireAdmin(req, res, 'audit').then(function (a) {
+      if (!a) { return; }
+      var limit = Math.max(1, Math.min(500, int((query && query.limit) || 100, 100)));
+      var adminFilter = String((query && query.admin) || '');
+      var resolveActor = Promise.resolve(adminFilter);
+      if (adminFilter) {
+        /* The app may pass an admin username; resolve it to the admin id
+         * (the actor stored on /logs rows) — otherwise match literally. */
+        resolveActor = dbGet('/admins_by_name/' + safeKey(adminFilter.toLowerCase())).then(function (idx) {
+          return (idx && idx.uid) ? idx.uid : adminFilter;
+        }).catch(function () { return adminFilter; });
+      }
+      return resolveActor.then(function (actorId) {
+        return dbList('/logs').then(function (list) {
+          if (query.action) {
+            list = list.filter(function (x) { return String(x.action || '').indexOf(String(query.action)) === 0; });
+          }
+          if (adminFilter) {
+            list = list.filter(function (x) { return x.actor === actorId || x.actor === adminFilter; });
+          }
+          if (query.from) { list = list.filter(function (x) { return String(x.created_at || '').slice(0, 10) >= String(query.from); }); }
+          if (query.to) { list = list.filter(function (x) { return String(x.created_at || '').slice(0, 10) <= String(query.to); }); }
+          list.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+          ok(res, { logs: list.slice(0, limit), total: list.length });
+        });
+      });
+    });
+  },
+  'GET /admin/audit/financial.php': function (req, res, body, raw, query) {
+    return requireAdmin(req, res, 'audit').then(function (a) {
+      if (!a) { return; }
+      var limit = Math.max(1, Math.min(500, int((query && query.limit) || 100, 100)));
+      return dbList('/logs').then(function (list) {
+        list = list.filter(function (x) {
+          var act = String(x.action || '');
+          return act.indexOf('wallet.') === 0 || act.indexOf('deposit.') === 0 ||
+            act.indexOf('withdraw.') === 0 ||
+            act.indexOf('admin.wallet_') === 0 || act.indexOf('admin.deposit_') === 0 ||
+            act.indexOf('admin.withdraw_') === 0 || act === 'admin.finance_close';
+        });
+        list.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        ok(res, { logs: list.slice(0, limit), total: list.length });
+      });
+    });
+  },
+  'GET /admin/audit/matches.php': function (req, res, body, raw, query) {
+    return requireAdmin(req, res, 'audit').then(function (a) {
+      if (!a) { return; }
+      var limit = Math.max(1, Math.min(500, int((query && query.limit) || 100, 100)));
+      return dbList('/logs').then(function (list) {
+        list = list.filter(function (x) {
+          var act = String(x.action || '');
+          return act.indexOf('match.') === 0 || act.indexOf('admin.match') === 0 ||
+            act.indexOf('admin.tournament') === 0;
+        });
+        list.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        ok(res, { logs: list.slice(0, limit), total: list.length });
+      });
+    });
+  },
+  'GET /admin/audit/permissions.php': function (req, res, body, raw, query) {
+    return requireAdmin(req, res, 'audit').then(function (a) {
+      if (!a) { return; }
+      var limit = Math.max(1, Math.min(500, int((query && query.limit) || 100, 100)));
+      return dbList('/logs').then(function (list) {
+        /* Sub-admin / permission changes only (actions carrying
+         * 'subadmin' or 'permission'), NOT every admin.* action. */
+        list = list.filter(function (x) {
+          var act = String(x.action || '');
+          return act.indexOf('subadmin') >= 0 || act.indexOf('permission') >= 0;
+        });
+        list.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        ok(res, { logs: list.slice(0, limit), total: list.length });
+      });
+    });
+  },
+  'GET /admin/audit/devices.php': function (req, res) {
+    return requireAdmin(req, res, 'audit').then(function (a) {
+      if (!a) { return; }
+      return Promise.all([dbList('/admins'), dbList('/admin_sessions'), dbList('/logs')]).then(function (r) {
+        var admins = r[0], asess = r[1], logs = r[2];
+        var adminRows = admins.map(function (ad) {
+          var lastLogin = '', lastDevice = '';
+          logs.forEach(function (l) {
+            if (l.action === 'admin.login' && l.actor === ad.id && String(l.created_at || '') > lastLogin) {
+              lastLogin = l.created_at;
+            }
+          });
+          asess.forEach(function (s) {
+            if (s.admin_id === ad.id && String(s.created_at || '') > lastLogin) {
+              lastLogin = s.created_at;
+              lastDevice = s.user_agent || '';
+            }
+          });
+          return { username: ad.username, last_login_at: lastLogin, last_device: lastDevice };
+        });
+        asess.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        ok(res, { admins: adminRows, sessions: asess.slice(0, 100) });
+      });
+    });
+  },
+
+  /* ================= v3.0 §12 — AI ASSISTANT / DATA INSIGHTS (perm 'assistant') ================= */
+  'GET /admin/assistant/daily.php': function (req, res) {
+    return requireAdmin(req, res, 'assistant').then(function (a) {
+      if (!a) { return; }
+      return dailySummaryData().then(function (ds) {
+        ok(res, { date: dateStr(new Date()), summary: ds.summary,
+          anomalies: ds.anomalies, recommendations: ds.recommendations });
+      });
+    });
+  },
+  'POST /admin/assistant/ask.php': function (req, res, body) {
+    return requireAdmin(req, res, 'assistant').then(function (a) {
+      if (!a) { return; }
+      var query = String(body.query || '').trim();
+      if (!query) { return errJson(res, 400, 'query is required'); }
+      var ql = query.toLowerCase();
+      var unknown = function () {
+        ok(res, { answer: 'I can answer from live data about users, matches, deposits, withdrawals, revenue, pending items, tickets, tournaments and security events. Try e.g. "revenue today", "pending deposits", "suspicious user <username>" or "why is deposit <txnid> pending".',
+          suggestions: ['revenue today', 'pending deposits', 'pending withdrawals', 'new users today', 'open tickets', 'failed logins'],
+          rows: [], module: 'dashboard' });
+      };
+      return Promise.all([dbList('/users'), dbList('/matches'), dbList('/deposits'),
+        dbList('/withdrawals'), dbList('/transactions'), dbList('/tickets'),
+        dbList('/security_events'), dbList('/tournaments')]).then(function (r) {
+        var users = r[0], matches = r[1], deps = r[2], wds = r[3], txs = r[4],
+          tickets = r[5], secs = r[6], trns = r[7];
+        var todayStr = dateStr(new Date());
+        var findUser = function () {
+          for (var i = 0; i < users.length; i++) {
+            var un = String(users[i].username || '').toLowerCase();
+            if (un && ql.indexOf(un) >= 0) { return users[i]; }
+          }
+          return null;
+        };
+        var findMatch = function () {
+          for (var i = 0; i < matches.length; i++) {
+            if (String(matches[i].matchno || '') && ql.indexOf(String(matches[i].matchno)) >= 0) { return matches[i]; }
+          }
+          return null;
+        };
+        /* Entity questions first: a named user or matchno. */
+        var u = findUser();
+        if (u && (ql.indexOf('suspicious') >= 0 || ql.indexOf('risk') >= 0 || ql.indexOf('user') >= 0 || ql.indexOf(u.username.toLowerCase()) >= 0)) {
+          return loadIntelData().then(function (D) {
+            var st = computeUserStats(u, D);
+            var flags = st.risk.flags.length ? st.risk.flags.join(', ') : 'none';
+            ok(res, { answer: u.username + ': LTV ৳' + st.ltv + ' (deposits ৳' + st.deposits_total +
+              ', withdrawals ৳' + st.withdrawals_total + '), ' + st.joins + ' joins, ' + st.wins +
+              ' wins, engagement ' + st.engagement + '/100, risk flags: ' + flags +
+              ', devices: ' + (st.devices.length ? st.devices.join(', ') : 'none recorded') +
+              ', last active ' + (st.last_active_at || 'never') + '.',
+              rows: [publicUser(u)], module: 'users' });
+          });
+        }
+        var m = findMatch();
+        if (m) {
+          ok(res, { answer: 'Match ' + m.matchno + ' (' + (m.matchtitle || m.title || '') + '): status ' +
+            (m.status || '') + ', entry ৳' + num(m.entryfee, 0) + ', joined ' + int(m.joined, 0) +
+            '/' + int(m.slots, m.limit_players || 0) + ', scheduled ' + (m.timeanddate || '') + '.',
+            rows: [matchPublic(m, true)], module: 'matches' });
+        }
+        /* "why is deposit X pending" — match a txnid or deposit id. */
+        if (ql.indexOf('why') >= 0 && (ql.indexOf('deposit') >= 0 || ql.indexOf('withdraw') >= 0)) {
+          var hit = null;
+          deps.forEach(function (d) {
+            if (String(d.txnid || '').toLowerCase() && ql.indexOf(String(d.txnid).toLowerCase()) >= 0) { hit = d; }
+            if (String(d.id || '') && ql.indexOf(String(d.id).toLowerCase()) >= 0) { hit = d; }
+          });
+          if (hit) {
+            var ageH = Math.round((Date.now() - Date.parse(String(hit.created_at || ''))) / 3600000);
+            ok(res, { answer: 'Deposit ' + hit.id + ' (TxnID ' + (hit.txnid || '') + ') for ' +
+              (hit.username || hit.user_id || '') + ' of ৳' + num(hit.amount, 0) + ' via ' + (hit.method || '') +
+              ' is ' + hit.status + ', submitted ' + ageH + 'h ago. ' +
+              (hit.status === 'pending' ? 'An admin must approve or reject it in Deposits.' :
+                hit.status === 'rejected' ? 'It was rejected' + (hit.reject_reason ? ': ' + hit.reject_reason : '.') + '.' : 'It was approved.') ,
+              rows: [hit], module: 'deposits' });
+            return;
+          }
+          var pend = deps.filter(function (d) { return d.status === 'pending'; });
+          ok(res, { answer: 'There are ' + pend.length + ' pending deposit(s). ' +
+            (pend.length ? 'The oldest is ' + pend[0].id + ' (৳' + num(pend[0].amount, 0) + ', ' + (pend[0].username || '') + '). An admin must approve or reject each one in Deposits.' : 'Nothing is waiting right now.'),
+            rows: pend.slice(0, 10), module: 'deposits' });
+          return;
+        }
+        if (ql.indexOf('revenue') >= 0) {
+          var depToday = sumAmt(deps, function (d) {
+            return d.status === 'approved' && String(d.created_at || '').slice(0, 10) === todayStr;
+          });
+          var feeToday = 0, prizeToday = 0;
+          txs.forEach(function (t) {
+            if (String(t.created_at || '').slice(0, 10) !== todayStr) { return; }
+            if (t.type === 'match_join') { feeToday += Math.abs(num(t.amount, 0)); }
+            if (t.type === 'prize' || t.type === 'leaderboard_prize') { prizeToday += num(t.amount, 0); }
+          });
+          var wdToday = sumAmt(wds, function (w) {
+            return w.status === 'approved' && String(w.created_at || '').slice(0, 10) === todayStr;
+          });
+          ok(res, { answer: 'Today: approved deposits ৳' + depToday + ', entry fees ৳' + feeToday +
+            ', approved withdrawals ৳' + wdToday + ', prizes paid ৳' + prizeToday +
+            '. Net today: ৳' + (depToday + feeToday - wdToday - prizeToday) + '.',
+            rows: [], module: 'finance' });
+          return;
+        }
+        if (ql.indexOf('pending deposit') >= 0 || (ql.indexOf('pending') >= 0 && ql.indexOf('deposit') >= 0)) {
+          var pd = deps.filter(function (d) { return d.status === 'pending'; });
+          var pdSum = sumAmt(pd);
+          ok(res, { answer: 'There are ' + pd.length + ' pending deposit(s) totalling ৳' + pdSum + '. ' +
+            (pd.length ? 'Oldest: ' + pd[pd.length - 1].id + ' (৳' + num(pd[pd.length - 1].amount, 0) + ').' : ''),
+            rows: pd.slice(0, 10), module: 'deposits' });
+          return;
+        }
+        if (ql.indexOf('pending withdraw') >= 0 || (ql.indexOf('pending') >= 0 && ql.indexOf('withdraw') >= 0)) {
+          var pw = wds.filter(function (w) { return w.status === 'pending'; });
+          ok(res, { answer: 'There are ' + pw.length + ' pending withdrawal(s) totalling ৳' + sumAmt(pw) + '.',
+            rows: pw.slice(0, 10), module: 'withdrawals' });
+          return;
+        }
+        if (ql.indexOf('pending') >= 0) {
+          var allP = deps.filter(function (d) { return d.status === 'pending'; }).length +
+            wds.filter(function (w) { return w.status === 'pending'; }).length;
+          ok(res, { answer: 'Pending right now: ' + deps.filter(function (d) { return d.status === 'pending'; }).length +
+            ' deposit(s) and ' + wds.filter(function (w) { return w.status === 'pending'; }).length + ' withdrawal(s) — ' + allP + ' total.',
+            rows: [], module: 'deposits' });
+          return;
+        }
+        if (ql.indexOf('new user') >= 0 || ql.indexOf('new users') >= 0) {
+          var nu = users.filter(function (x) {
+            return String(x.created_at || '').slice(0, 10) === todayStr;
+          });
+          ok(res, { answer: nu.length + ' new user(s) registered today (' + todayStr + '). Total users: ' + users.length + '.',
+            rows: nu.slice(0, 10).map(publicUser), module: 'users' });
+          return;
+        }
+        if (ql.indexOf('user') >= 0) {
+          ok(res, { answer: 'Total users: ' + users.length + ' (' +
+            users.filter(function (x) { return x.status === 'active'; }).length + ' active, ' +
+            users.filter(function (x) { return x.status === 'banned'; }).length + ' banned).',
+            rows: [], module: 'users' });
+          return;
+        }
+        if (ql.indexOf('match') >= 0) {
+          var live = matches.filter(function (x) { return x.status === 'live'; }).length;
+          var upc = matches.filter(function (x) { return x.status === 'upcoming'; }).length;
+          ok(res, { answer: 'Matches: ' + matches.length + ' total, ' + live + ' live, ' + upc +
+            ' upcoming, ' + matches.filter(function (x) { return x.status === 'completed'; }).length + ' completed.',
+            rows: matches.slice(0, 10).map(function (x) { return matchPublic(x, true); }), module: 'matches' });
+          return;
+        }
+        if (ql.indexOf('ticket') >= 0) {
+          var open = tickets.filter(function (t) { return t.status === 'open' || t.status === 'in_progress'; }).length;
+          ok(res, { answer: 'Support tickets: ' + tickets.length + ' total, ' + open + ' open/in progress.',
+            rows: tickets.slice(0, 10), module: 'support' });
+          return;
+        }
+        if (ql.indexOf('tournament') >= 0) {
+          ok(res, { answer: 'Tournaments: ' + trns.length + ' total (' +
+            trns.filter(function (t) { return t.status === 'live'; }).length + ' live, ' +
+            trns.filter(function (t) { return t.status === 'registration'; }).length + ' in registration).',
+            rows: trns.slice(0, 10), module: 'tournaments' });
+          return;
+        }
+        if (ql.indexOf('failed login') >= 0 || ql.indexOf('login') >= 0) {
+          var failed = secs.filter(function (s) {
+            return s.type === 'failed_login' && Date.parse(String(s.created_at || '')) > Date.now() - 24 * 3600 * 1000;
+          }).length;
+          ok(res, { answer: 'Failed admin logins in the last 24h: ' + failed + '.',
+            rows: secs.filter(function (s) { return s.type === 'failed_login'; }).slice(0, 10),
+            module: 'security' });
+          return;
+        }
+        if (ql.indexOf('deposit') >= 0) {
+          var depAppr = sumAmt(deps, function (d) { return d.status === 'approved'; });
+          ok(res, { answer: 'Deposits: ' + deps.length + ' total, ' +
+            deps.filter(function (d) { return d.status === 'pending'; }).length + ' pending, approved sum ৳' + depAppr + '.',
+            rows: deps.slice(0, 10), module: 'deposits' });
+          return;
+        }
+        if (ql.indexOf('withdraw') >= 0) {
+          var wdAppr = sumAmt(wds, function (w) { return w.status === 'approved'; });
+          ok(res, { answer: 'Withdrawals: ' + wds.length + ' total, ' +
+            wds.filter(function (w) { return w.status === 'pending'; }).length + ' pending, approved sum ৳' + wdAppr + '.',
+            rows: wds.slice(0, 10), module: 'withdrawals' });
+          return;
+        }
+        unknown();
+      });
+    });
+  },
+
+  /* ================= v3.0 §13 — ASSET LIBRARY (perm 'assets') ================= */
+  'GET /admin/assets.php': function (req, res) {
+    return requireAdmin(req, res, 'assets').then(function (a) {
+      if (!a) { return; }
+      return Promise.all([dbList('/images'), dbList('/asset_videos'),
+        dbList('/asset_meta'), getSettings(), dbList('/banners')]).then(function (r) {
+        var images = r[0], videos = r[1], metas = r[2], settings = r[3], banners = r[4];
+        var metaByKey = {};
+        metas.forEach(function (m) { metaByKey[m.id] = m; });
+        var usedUrls = {};
+        var payImgs = settings.payment_images || {};
+        Object.keys(payImgs).forEach(function (slot) {
+          if (payImgs[slot]) { usedUrls[payImgs[slot]] = usedUrls[payImgs[slot]] || []; usedUrls[payImgs[slot]].push('settings:' + slot); }
+        });
+        banners.forEach(function (b) {
+          var u = b.image || b.image_url || '';
+          if (u) { usedUrls[u] = usedUrls[u] || []; usedUrls[u].push('banner:' + b.id); }
+        });
+        var hashGroups = {};
+        var imageRows = images.map(function (im) {
+          var fn = im.filename || im.id;
+          var url = imageUrl(fn);
+          var meta = metaByKey[safeKey(fn)] || {};
+          if (im.hash) {
+            if (!hashGroups[im.hash]) { hashGroups[im.hash] = []; }
+            hashGroups[im.hash].push(fn);
+          }
+          return { file: fn, slot: im.slot || '', url: url,
+            size: num(im.size, 0), hash: im.hash || '',
+            category: meta.category || '', folder: meta.folder || '',
+            used_in: usedUrls[url] || [], created_at: im.created_at || '' };
+        });
+        var duplicates = Object.keys(hashGroups).map(function (h) {
+          return { hash: h, files: hashGroups[h] };
+        }).filter(function (x) { return x.files.length >= 2; });
+        var unused = imageRows.filter(function (x) { return !x.used_in.length; }).length;
+        ok(res, { images: imageRows, videos: videos,
+          stats: { total_images: imageRows.length, total_videos: videos.length,
+            unused_images: unused, storage_rows: imageRows.length + videos.length },
+          duplicates: duplicates });
+      });
+    });
+  },
+  'POST /admin/assets/meta.php': function (req, res, body) {
+    return requireAdmin(req, res, 'assets').then(function (a) {
+      if (!a) { return; }
+      var file = String(body.file || '');
+      if (!file) { return errJson(res, 400, 'file is required'); }
+      return dbGet('/images/' + safeKey(file)).then(function (im) {
+        if (!im) { return errJson(res, 400, 'Unknown image file: ' + file); }
+        var row = { category: String(body.category || ''), folder: String(body.folder || ''),
+          file: file, updated_at: iso(), updated_by: a.username };
+        return dbPut('/asset_meta/' + safeKey(file), row).then(function () {
+          audit('admin.asset_meta', a.id, 'meta for ' + file + ' category=' + row.category + ' folder=' + row.folder);
+          ok(res, { meta: row, message: 'Metadata saved' });
+        });
+      });
+    });
+  },
+  'POST /admin/assets/video.php': function (req, res, body) {
+    return requireAdmin(req, res, 'assets').then(function (a) {
+      if (!a) { return; }
+      var title = String(body.title || '').trim();
+      var url = String(body.url || '').trim();
+      var category = String(body.category || '');
+      if (!title || !url) { return errJson(res, 400, 'title and url are required'); }
+      var okUrl = /^https?:\/\/.+/.test(url) &&
+        (/(\.mp4|\.webm|\.mov)(\?.*)?$/.test(url) ||
+         /youtube\.com|youtu\.be|vimeo\.com/.test(url));
+      if (!okUrl) {
+        return errJson(res, 400, 'url must be http(s) and end .mp4/.webm/.mov or be a YouTube/Vimeo link');
+      }
+      var id = uid('vid');
+      var row = { id: id, title: title, url: url, category: category,
+        created_at: iso(), created_by: a.username };
+      return dbPut('/asset_videos/' + id, row).then(function () {
+        audit('admin.asset_video_add', a.id, 'video ' + title);
+        ok(res, { video: row, message: 'Video saved' });
+      });
+    });
+  },
+  'DELETE /admin/assets/video/{id}.php': function (req, res, body, raw, query, id) {
+    return requireAdmin(req, res, 'assets').then(function (a) {
+      if (!a) { return; }
+      return dbGet('/asset_videos/' + safeKey(id)).then(function (row) {
+        if (!row) { return errJson(res, 404, 'Video not found'); }
+        return dbDelete('/asset_videos/' + safeKey(id)).then(function () {
+          audit('admin.asset_video_delete', a.id, 'video ' + (row.title || id) + ' deleted');
+          ok(res, { message: 'Video deleted' });
+        });
+      });
+    });
+  },
+  'POST /admin/assets/hash.php': function (req, res, body) {
+    return requireAdmin(req, res, 'assets').then(function (a) {
+      if (!a) { return; }
+      return dbList('/images').then(function (list) {
+        var jobs = [];
+        var updated = 0;
+        list.forEach(function (im) {
+          if (im.hash || !im.data) { return; }
+          var hash = crypto.createHash('sha256')
+            .update(Buffer.from(String(im.data), 'base64')).digest('hex');
+          updated++;
+          jobs.push(dbPatch('/images/' + safeKey(im.filename || im.id), { hash: hash }));
+        });
+        return Promise.all(jobs).then(function () {
+          audit('admin.asset_hash_backfill', a.id, 'hashed ' + updated + ' image(s)');
+          ok(res, { updated: updated });
+        });
+      });
+    });
+  },
+
+  /* ================= v3.0 §14 — CUSTOM DASHBOARD (perm 'dashboard') ================= */
+  'GET /admin/dashboard/prefs.php': function (req, res) {
+    return requireAdmin(req, res, 'dashboard').then(function (a) {
+      if (!a) { return; }
+      return dbGet('/dashboard_prefs/' + safeKey(a.id)).then(function (p) {
+        ok(res, { prefs: p || {} });
+      });
+    });
+  },
+  'POST /admin/dashboard/prefs.php': function (req, res, body) {
+    return requireAdmin(req, res, 'dashboard').then(function (a) {
+      if (!a) { return; }
+      /* adminId comes from the auth token only — never from the body. */
+      var prefs = {};
+      if (body.widgets !== undefined) {
+        if (!isObj(body.widgets)) { return errJson(res, 400, 'widgets must be an object'); }
+        prefs.widgets = body.widgets;
+      }
+      if (body.order !== undefined) {
+        if (!Array.isArray(body.order)) { return errJson(res, 400, 'order must be an array'); }
+        prefs.order = body.order.map(String);
+      }
+      if (body.favorites !== undefined) {
+        if (!Array.isArray(body.favorites)) { return errJson(res, 400, 'favorites must be an array'); }
+        prefs.favorites = body.favorites.map(String);
+      }
+      if (body.accent !== undefined) {
+        var accents = ['cyan', 'purple', 'pink', 'green'];
+        if (accents.indexOf(String(body.accent)) < 0) {
+          return errJson(res, 400, 'accent must be one of: ' + accents.join(', '));
+        }
+        prefs.accent = String(body.accent);
+      }
+      if (body.compact !== undefined) { prefs.compact = !!body.compact; }
+      if (body.fullscreen !== undefined) { prefs.fullscreen = !!body.fullscreen; }
+      if (body.filters !== undefined) {
+        if (!isObj(body.filters)) { return errJson(res, 400, 'filters must be an object'); }
+        prefs.filters = body.filters;
+      }
+      if (!Object.keys(prefs).length) { return errJson(res, 400, 'No preference fields provided'); }
+      return dbPatch('/dashboard_prefs/' + safeKey(a.id), prefs).then(function () {
+        return dbGet('/dashboard_prefs/' + safeKey(a.id)).then(function (saved) {
+          ok(res, { prefs: saved || prefs, message: 'Preferences saved' });
+        });
+      });
+    });
+  },
+  'POST /admin/dashboard/reset.php': function (req, res, body) {
+    return requireAdmin(req, res, 'dashboard').then(function (a) {
+      if (!a) { return; }
+      return dbDelete('/dashboard_prefs/' + safeKey(a.id)).then(function () {
+        audit('admin.dashboard_reset', a.id, 'dashboard prefs reset for ' + a.username);
+        ok(res, { message: 'Dashboard preferences reset', prefs: {} });
+      });
+    });
   }
 };
+
+/* ---------------- v3.0 §2/§4/§12 SHARED HELPERS ----------------
+ * All v3 intel/finance/assistant endpoints read the same live rows;
+ * these helpers are the one implementation so the numbers agree. */
+function sumAmt(list, pred) {
+  var t = 0;
+  (list || []).forEach(function (x) { if (!pred || pred(x)) { t += num(x.amount, 0); } });
+  return t;
+}
+/* ISO week key "YYYY-Www" for a created_at ISO string. */
+function isoWeekOf(createdAt) {
+  var d = new Date(String(createdAt || ''));
+  if (isNaN(d.getTime())) { return ''; }
+  var day = (d.getUTCDay() + 6) % 7; /* Mon=0 */
+  var th = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - day + 3));
+  var year = th.getUTCFullYear();
+  var jan4 = new Date(Date.UTC(year, 0, 4));
+  var jan4day = (jan4.getUTCDay() + 6) % 7;
+  var week1 = new Date(Date.UTC(year, 0, 4 - jan4day));
+  var week = 1 + Math.round((th.getTime() - week1.getTime()) / (7 * 24 * 3600 * 1000));
+  return year + '-W' + (week < 10 ? '0' + week : '' + week);
+}
+/* Load every collection the intel endpoints need, in parallel. */
+function loadIntelData() {
+  return Promise.all([dbList('/users'), dbList('/sessions'), dbList('/participations'),
+    dbList('/deposits'), dbList('/withdrawals'), dbList('/transactions'),
+    dbList('/results')]).then(function (r) {
+    return { users: r[0], sessions: r[1], parts: r[2], deps: r[3],
+      wds: r[4], txs: r[5], results: r[6] };
+  });
+}
+/* Per-user stats per spec §2 (exact definitions):
+ *   ltv = approved deposits sum - approved withdrawals sum
+ *   engagement = min(100, logins*2 + joins*5 + deposits*10)
+ *     (logins = /sessions rows for the user; deposits = approved count)
+ *   risk flags: multi_account (same device_id or phone as another user),
+ *     velocity (>5 joins in 24h), high_refund (>2 refund tx)
+ *   devices = device_ids from the user's sessions
+ *   last_active_at = newest session / participation / transaction time */
+function computeUserStats(u, D) {
+  var mySess = D.sessions.filter(function (s) { return s.user_id === u.id; });
+  var myParts = D.parts.filter(function (p) { return p.user_id === u.id; });
+  var myDeps = D.deps.filter(function (d) { return d.user_id === u.id; });
+  var myWds = D.wds.filter(function (w) { return w.user_id === u.id; });
+  var myTxs = D.txs.filter(function (t) { return t.user_id === u.id; });
+  var depAppr = myDeps.filter(function (d) { return d.status === 'approved'; });
+  var wdAppr = myWds.filter(function (w) { return w.status === 'approved'; });
+  var depSum = sumAmt(depAppr), wdSum = sumAmt(wdAppr);
+  var wins = 0;
+  D.results.forEach(function (r) {
+    (r.winners || []).forEach(function (w) {
+      if ((w.username || w.player_name || '') === u.username) { wins++; }
+    });
+  });
+  var logins = mySess.length;
+  var engagement = Math.max(0, Math.min(100, logins * 2 + myParts.length * 5 + depAppr.length * 10));
+  var flags = [];
+  var myDevices = {};
+  mySess.forEach(function (s) { if (s.device_id) { myDevices[s.device_id] = true; } });
+  var multi = false;
+  D.users.forEach(function (other) {
+    if (other.id === u.id) { return; }
+    if (u.phone && other.phone && String(other.phone) === String(u.phone)) { multi = true; }
+  });
+  if (!multi) {
+    D.sessions.forEach(function (s) {
+      if (s.user_id !== u.id && s.device_id && myDevices[s.device_id]) { multi = true; }
+    });
+  }
+  if (multi) { flags.push('multi_account'); }
+  var now = Date.now(), recentJoins = 0;
+  myParts.forEach(function (p) {
+    if (Date.parse(String(p.join_time || p.created_at || '')) > now - 24 * 3600 * 1000) { recentJoins++; }
+  });
+  if (recentJoins > 5) { flags.push('velocity'); }
+  var refunds = myTxs.filter(function (t) { return t.type === 'refund'; }).length;
+  if (refunds > 2) { flags.push('high_refund'); }
+  var lastActive = u.created_at || '';
+  var bump = function (t) {
+    if (t && String(t) > String(lastActive)) { lastActive = t; }
+  };
+  mySess.forEach(function (s) { bump(s.created_at); });
+  myParts.forEach(function (p) { bump(p.join_time || p.created_at); });
+  myTxs.forEach(function (t) { bump(t.created_at); });
+  var devices = Object.keys(myDevices);
+  return { ltv: depSum - wdSum, deposits_total: depSum, withdrawals_total: wdSum,
+    joins: myParts.length, wins: wins, engagement: engagement,
+    risk: { score: flags.length * 25, flags: flags }, devices: devices,
+    last_active_at: lastActive, logins: logins, deposits_count: depAppr.length };
+}
+function userTimeline(u, D) {
+  var evs = [];
+  D.txs.filter(function (t) { return t.user_id === u.id; }).forEach(function (t) {
+    evs.push({ at: t.created_at || '', kind: 'transaction',
+      text: (t.type || '') + ' ' + num(t.amount, 0) + (t.note ? ' — ' + t.note : '') });
+  });
+  D.parts.filter(function (p) { return p.user_id === u.id; }).forEach(function (p) {
+    evs.push({ at: p.join_time || p.created_at || '', kind: 'join',
+      text: 'Joined match ' + (p.matchno || p.match_id || '') });
+  });
+  D.sessions.filter(function (s) { return s.user_id === u.id; }).forEach(function (s) {
+    evs.push({ at: s.created_at || '', kind: 'login',
+      text: 'Login' + (s.device_id ? ' from device ' + s.device_id : '') });
+  });
+  evs.sort(function (x, y) { return String(y.at || '').localeCompare(String(x.at || '')); });
+  return evs.slice(0, 100);
+}
+/* Finance aggregates per spec §4. entry_fees_sum is the POSITIVE total of
+ * match_join charges (the tx rows store them as negative amounts; the
+ * absolute value is the fee collected). prizes_paid_sum covers prize +
+ * leaderboard_prize payouts. */
+function financeAgg(deps, wds, txs) {
+  var depApprSum = sumAmt(deps, function (d) { return d.status === 'approved'; });
+  var depPend = deps.filter(function (d) { return d.status === 'pending'; }).length;
+  var wdApprSum = sumAmt(wds, function (w) { return w.status === 'approved'; });
+  var entryFees = 0, prizes = 0;
+  (txs || []).forEach(function (t) {
+    if (t.type === 'match_join') { entryFees += Math.abs(num(t.amount, 0)); }
+    if (t.type === 'prize' || t.type === 'leaderboard_prize') { prizes += num(t.amount, 0); }
+  });
+  return { deposits_approved_sum: depApprSum, deposits_pending_count: depPend,
+    withdrawals_approved_sum: wdApprSum, entry_fees_sum: entryFees,
+    prizes_paid_sum: prizes,
+    net: depApprSum + entryFees - wdApprSum - prizes };
+}
+/* Daily summary shared by §12 daily.php and the §6 daily_report tick
+ * action: same numbers, one implementation. */
+function dailySummaryData() {
+  return Promise.all([dbList('/users'), dbList('/deposits'), dbList('/withdrawals'),
+    dbList('/matches'), dbList('/transactions'), dbList('/security_events')]).then(function (r) {
+    var users = r[0], deps = r[1], wds = r[2], matches = r[3], txs = r[4], secs = r[5];
+    var now = Date.now();
+    var dayAgo = now - 24 * 3600 * 1000, weekAgo = now - 7 * 24 * 3600 * 1000;
+    var since = function (x, ms) { return Date.parse(String(x.created_at || '')) > now - ms; };
+    var new24 = users.filter(function (u) { return since(u, 24 * 3600 * 1000); }).length;
+    var new7 = users.filter(function (u) { return since(u, 7 * 24 * 3600 * 1000); }).length;
+    var dep24 = deps.filter(function (d) { return since(d, 24 * 3600 * 1000); });
+    var depSum24 = sumAmt(dep24, function (d) { return d.status === 'approved'; });
+    var wdSum24 = sumAmt(wds.filter(function (w) { return since(w, 24 * 3600 * 1000); }),
+      function (w) { return w.status === 'approved'; });
+    var pendDeps = deps.filter(function (d) { return d.status === 'pending'; }).length;
+    var pendWds = wds.filter(function (w) { return w.status === 'pending'; }).length;
+    var activeMatches = matches.filter(function (m) {
+      return m.status !== 'deleted' && (m.status === 'upcoming' || m.status === 'live');
+    }).length;
+    var dep7 = deps.filter(function (d) { return since(d, 7 * 24 * 3600 * 1000); });
+    var wd7 = wds.filter(function (w) { return since(w, 7 * 24 * 3600 * 1000); });
+    var tx7 = txs.filter(function (t) { return since(t, 7 * 24 * 3600 * 1000); });
+    var agg7 = financeAgg(dep7, wd7, tx7);
+    var revenue7 = agg7.deposits_approved_sum + agg7.entry_fees_sum;
+    var net7 = agg7.net;
+    var summary = { new_users_24h: new24, new_users_7d: new7,
+      deposits_24h: dep24.length, deposits_sum_24h: depSum24,
+      withdrawals_sum_24h: wdSum24, pending_deposits: pendDeps,
+      pending_withdrawals: pendWds, active_matches: activeMatches,
+      revenue_7d: revenue7, net_7d: net7 };
+    /* 7-day daily averages (approved deposits per day) for anomaly rules. */
+    var days = lastNDays(7);
+    var perDay = days.map(function (d) {
+      return sumAmt(deps, function (x) {
+        return x.status === 'approved' && String(x.created_at || '').slice(0, 10) === d;
+      });
+    });
+    var avgDay = perDay.reduce(function (a, b) { return a + b; }, 0) / 7;
+    var todayStr = dateStr(new Date());
+    var todaySum = sumAmt(deps, function (x) {
+      return x.status === 'approved' && String(x.created_at || '').slice(0, 10) === todayStr;
+    });
+    var failed24 = secs.filter(function (s) {
+      return s.type === 'failed_login' && Date.parse(String(s.created_at || '')) > dayAgo;
+    }).length;
+    var failed7d = secs.filter(function (s) {
+      return s.type === 'failed_login' && Date.parse(String(s.created_at || '')) > weekAgo;
+    }).length;
+    var anomalies = [];
+    if (avgDay > 0 && todaySum < avgDay * 0.5) {
+      anomalies.push({ text: 'Approved deposits today (৳' + todaySum +
+        ') are under half the 7-day daily average (৳' + Math.round(avgDay) + ').',
+        severity: 'medium' });
+    }
+    if (pendDeps > 5) {
+      anomalies.push({ text: pendDeps + ' deposits are waiting for approval.',
+        severity: 'high' });
+    }
+    if (failed24 > 5 || (failed7d > 0 && failed24 > (failed7d / 7) * 2 + 5)) {
+      anomalies.push({ text: 'Failed admin logins in the last 24h: ' + failed24 + '.',
+        severity: 'high' });
+    }
+    var recommendations = [];
+    if (pendDeps > 0) {
+      recommendations.push({ text: 'Review ' + pendDeps + ' pending deposit(s) — users are waiting for their money.',
+        action_module: 'deposits' });
+    }
+    if (pendWds > 0) {
+      recommendations.push({ text: 'Review ' + pendWds + ' pending withdrawal(s).',
+        action_module: 'withdrawals' });
+    }
+    if (new24 === 0) {
+      recommendations.push({ text: 'No new users in the last 24 hours — check banners and notices.',
+        action_module: 'banners' });
+    }
+    if (activeMatches === 0) {
+      recommendations.push({ text: 'No upcoming or live matches — create a match to keep players engaged.',
+        action_module: 'matches' });
+    }
+    if (!recommendations.length) {
+      recommendations.push({ text: 'Everything looks normal — no urgent action needed.',
+        action_module: 'dashboard' });
+    }
+    return { summary: summary, anomalies: anomalies, recommendations: recommendations };
+  });
+}
+/* Tournament seeding: standard bracket order for 4/8/16.
+ * 8 -> [1,8,4,5,3,6,2,7] (spec §3); 4 -> [1,4,2,3]; 16 -> standard. */
+function seedOrderFor(n) {
+  if (n === 4) { return [1, 4, 2, 3]; }
+  if (n === 8) { return [1, 8, 4, 5, 3, 6, 2, 7]; }
+  if (n === 16) { return [1, 16, 8, 9, 5, 12, 4, 13, 3, 14, 6, 11, 7, 10, 2, 15]; }
+  return [];
+}
+function shuffleArr(arr) {
+  var a = arr.slice();
+  for (var i = a.length - 1; i > 0; i--) {
+    var j = Math.floor(Math.random() * (i + 1));
+    var t = a[i]; a[i] = a[j]; a[j] = t;
+  }
+  return a;
+}
+/* Parse a match timeanddate ("YYYY-MM-DD hh:mm AM", Dhaka local) to epoch
+ * ms. Returns NaN when unparseable. */
+function parseMatchTime(s) {
+  var str = String(s || '').trim();
+  var m = str.match(/^(\d{4})-(\d{2})-(\d{2})[ T]+(\d{1,2}):(\d{2})\s*([AaPp])\.?[Mm]\.?$/);
+  if (!m) { return NaN; }
+  var h = parseInt(m[4], 10);
+  if (m[6].toUpperCase() === 'P' && h !== 12) { h += 12; }
+  if (m[6].toUpperCase() === 'A' && h === 12) { h = 0; }
+  /* Dhaka is UTC+6: store the wall time minus 6h to get UTC epoch. */
+  return Date.UTC(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10),
+    h - 6, parseInt(m[5], 10));
+}
+/* Fill one team slot of a bracket match: preferred slot ('team_a' /
+ * 'team_b') if empty, else the other empty slot. Resolves false when
+ * both slots are already filled. */
+function fillBracketSlot(match, team, preferred) {
+  var patch = null;
+  if (preferred && !match[preferred]) { patch = {}; patch[preferred] = team; }
+  else if (!match.team_a) { patch = { team_a: team }; }
+  else if (!match.team_b) { patch = { team_b: team }; }
+  if (!patch) { return Promise.resolve(false); }
+  return dbPatch('/bracket_matches/' + match.id, patch).then(function () { return true; });
+}
+/* Advance a verified bracket winner (spec §3: result.php records only;
+ * verify.php / resolve.php advance). Handles single-elim, double-elim
+ * (winners + losers + final) and round-robin (no advance). */
+function advanceTournamentWinner(t, match) {
+  var winner = match.winner;
+  if (!winner) { return Promise.resolve(null); }
+  if (t.format === 'roundrobin') { return Promise.resolve(null); }
+  var size = int(t.size, 4);
+  var totalRounds = Math.round(Math.log(size) / Math.log(2));
+  return dbList('/bracket_matches').then(function (all) {
+    var mine = all.filter(function (x) { return x.tournament_id === t.id; });
+    var findMatch = function (round, bracket, position) {
+      for (var i = 0; i < mine.length; i++) {
+        var x = mine[i];
+        if (int(x.round, 0) === round && String(x.bracket || 'winners') === bracket &&
+          int(x.position, 0) === position) { return x; }
+      }
+      return null;
+    };
+    var createMatch = function (round, bracket, position, teamA, teamB) {
+      var id = uid('bm');
+      var row = { id: id, tournament_id: t.id, round: round, bracket: bracket,
+        position: position, team_a: teamA || '', team_b: teamB || '',
+        score_a: 0, score_b: 0, winner: '', status: 'pending', created_at: iso() };
+      return dbPut('/bracket_matches/' + id, row).then(function () {
+        mine.push(row);
+        return row;
+      });
+    };
+    /* Place a team into (round, bracket, position): preferred slot when
+     * empty, else the other empty slot; if that match is already full
+     * (a bye/funnel collision), open a fresh match at the next free
+     * position in the same round so no team is ever silently dropped. */
+    var placeTeam = function (round, bracket, position, team, preferred) {
+      var m = findMatch(round, bracket, position);
+      if (m) {
+        return fillBracketSlot(m, team, preferred).then(function (placed) {
+          if (placed) { return m; }
+          var maxPos = -1;
+          mine.forEach(function (x) {
+            if (int(x.round, 0) === round && String(x.bracket || '') === bracket) {
+              maxPos = Math.max(maxPos, int(x.position, 0));
+            }
+          });
+          return createMatch(round, bracket, maxPos + 1, team, '');
+        });
+      }
+      return createMatch(round, bracket, position,
+        preferred === 'team_b' ? '' : team, preferred === 'team_b' ? team : '');
+    };
+    var ensureFinal = function (slot, team) {
+      var fin = findMatch(1, 'final', 0);
+      if (!fin) {
+        return createMatch(1, 'final', 0,
+          slot === 'team_a' ? team : '', slot === 'team_b' ? team : '');
+      }
+      return fillBracketSlot(fin, team, slot).then(function () { return fin; });
+    };
+    var bracket = String(match.bracket || 'winners');
+    var round = int(match.round, 1);
+    var pos = int(match.position, 0);
+    if (bracket === 'final') {
+      return dbPatch('/tournaments/' + t.id, { champion: winner, winner: winner }).then(function () { return null; });
+    }
+    if (t.format === 'double' && bracket === 'winners') {
+      /* Loser drops to the losers bracket: losers round 2r-1, position
+       * floor(p/2), first empty slot. */
+      var loser = match.team_a === winner ? match.team_b : match.team_a;
+      var drop = Promise.resolve(null);
+      if (loser) {
+        drop = placeTeam(2 * round - 1, 'losers', Math.floor(pos / 2), loser, null);
+      }
+      if (round >= totalRounds) {
+        /* Winners-bracket champion -> grand final team_a. */
+        return drop.then(function () { return ensureFinal('team_a', winner); });
+      }
+      var adv = placeTeam(round + 1, 'winners', Math.floor(pos / 2), winner,
+        pos % 2 === 0 ? 'team_a' : 'team_b');
+      return Promise.all([drop, adv]).then(function () { return null; });
+    }
+    if (t.format === 'double' && bracket === 'losers') {
+      /* Losers champion check BEFORE advancing: the winners bracket is
+       * finished (grand final exists with its team_a) and no other
+       * losers match is still live and no fresh loser can still arrive
+       * (no pending winners match) — then this winner takes the
+       * losers-champion slot (grand final team_b) instead of advancing
+       * into a match that could never find an opponent. */
+      var fin0 = findMatch(1, 'final', 0);
+      var champKnown = !!(fin0 && fin0.team_a);
+      var winnersPending = mine.some(function (x) {
+        return String(x.bracket || '') === 'winners' && x.status !== 'done';
+      });
+      var otherLosersPending = mine.some(function (x) {
+        return String(x.bracket || '') === 'losers' && x.id !== match.id &&
+          x.status !== 'done';
+      });
+      if (champKnown && !winnersPending && !otherLosersPending) {
+        return ensureFinal('team_b', winner);
+      }
+      return placeTeam(round + 1, 'losers', Math.floor(pos / 2), winner,
+        pos % 2 === 0 ? 'team_a' : 'team_b');
+    }
+    /* single-elim */
+    if (round >= totalRounds) {
+      return dbPatch('/tournaments/' + t.id, { champion: winner, winner: winner }).then(function () { return null; });
+    }
+    return placeTeam(round + 1, 'winners', Math.floor(pos / 2), winner,
+      pos % 2 === 0 ? 'team_a' : 'team_b');
+  });
+}
+/* CSV helpers (§10 export). */
+function csvEscape(v) {
+  var s = v === null || v === undefined ? '' : (typeof v === 'object' ? JSON.stringify(v) : String(v));
+  if (/[",\n\r]/.test(s)) { return '"' + s.replace(/"/g, '""') + '"'; }
+  return s;
+}
+function rowsToCsv(rows) {
+  var keys = [];
+  var seen = {};
+  (rows || []).forEach(function (r) {
+    Object.keys(r || {}).forEach(function (k) {
+      if (!seen[k] && k !== '_key' && k !== 'data' && k !== 'password_hash') { seen[k] = true; keys.push(k); }
+    });
+  });
+  var lines = [keys.map(csvEscape).join(',')];
+  (rows || []).forEach(function (r) {
+    lines.push(keys.map(function (k) { return csvEscape(r[k]); }).join(','));
+  });
+  return lines.join('\n');
+}
 
 function createMatch(body, admin) {
   var title = String(body.matchtitle || body.title || '').trim();
@@ -3693,7 +6578,7 @@ function createMatch(body, admin) {
     results_submitted: false,
     created_at: iso(), updated_at: iso() };
   return dbPut('/matches/' + id, m).then(function () {
-    audit('admin.match_create', admin.id, 'match ' + matchno + ' ' + title);
+    audit2('admin.match_create', admin.id, 'match ' + matchno + ' ' + title, null, m);
     return m;
   });
 }
@@ -3716,6 +6601,17 @@ function findHandler(method, pathname) {
   if (m) {
     var k3 = method + ' /admin/matches/{id}/' + m[2] + '.php';
     if (adminHandlers[k3]) { return { fn: adminHandlers[k3], id: decodeURIComponent(m[1]) }; }
+  }
+  /* v3.0: three-segment admin routes, both shapes:
+   *   /admin/<coll>/<id>/<action>.php  (tournaments teams/seed/result/...)
+   *   /admin/<coll>/<sub>/<id>.php    (users/intel/<id>, support/templates/<id>,
+   *                                    assets/video/<id>) */
+  m = pathname.match(/^\/admin\/([a-z]+)\/([^\/]+)\/([^\/]+)\.php$/);
+  if (m) {
+    var k4 = method + ' /admin/' + m[1] + '/{id}/' + m[3] + '.php';
+    if (adminHandlers[k4]) { return { fn: adminHandlers[k4], id: decodeURIComponent(m[2]) }; }
+    var k5 = method + ' /admin/' + m[1] + '/' + m[2] + '/{id}.php';
+    if (adminHandlers[k5]) { return { fn: adminHandlers[k5], id: decodeURIComponent(m[3]) }; }
   }
   return null;
 }
@@ -3768,6 +6664,16 @@ var server = http.createServer(function (req, res) {
   var method = (req.method || 'GET').toUpperCase();
   // normalize: strip trailing slash (except root)
   if (pathname.length > 1 && pathname.slice(-1) === '/') { pathname = pathname.slice(0, -1); }
+  /* v3.0 perf instrumentation (§8): record every request (method, path,
+   * ms, status) into the in-memory ring + counters. Wrapped on res.end
+   * so sendJson / errJson / raw paths are all captured exactly once. */
+  var perfT0 = Date.now();
+  var perfOrigEnd = res.end;
+  res.end = function () {
+    try { perfRecord(method, pathname, Date.now() - perfT0, res.statusCode || 200); }
+    catch (e) {}
+    return perfOrigEnd.apply(res, arguments);
+  };
 
   if (pathname === '/' && method === 'GET') {
     return ok(res, { service: 'kbd-esports-backend', version: APP_VERSION,
@@ -3830,11 +6736,13 @@ var server = http.createServer(function (req, res) {
         if (r && typeof r.catch === 'function') {
           r.catch(function (e) {
             console.error('[error]', method, pathname, e && e.stack || e);
+            perfErrRecord(method, pathname, e);
             if (!res.headersSent) { errJson(res, 500, 'Internal server error'); }
           });
         }
       } catch (e) {
         console.error('[error]', method, pathname, e && e.stack || e);
+        perfErrRecord(method, pathname, e);
         if (!res.headersSent) { errJson(res, 500, 'Internal server error'); }
       }
     };
