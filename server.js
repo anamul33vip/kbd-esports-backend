@@ -807,17 +807,56 @@ var userHandlers = {
 
   /* POST /password_reset_secure.php — HMAC signed when the app sends it.
    * Steps (body.action): send_otp {email} -> verify_otp {email, otp} ->
-   * reset_password {email, otp, new_password}. send_otp emails the code
-   * via EmailUX (see sendOtpEmail); if the email fails, it answers 502 and
-   * never claims success. The OTP is returned in the response only when
-   * KBD_DEV_OTP=1 (testing only). */
+   * reset_password. send_otp emails the code via EmailUX (see
+   * sendOtpEmail); if the email fails, it answers 502 and never claims
+   * success. The OTP is returned in the response only when KBD_DEV_OTP=1
+   * (testing only).
+   * APP CONTRACT (ForgetPassword.smali, verified 2026-12-09): the verify
+   * handler Q0 does getInt("user_id") + getString("username") on success
+   * — BOTH are required, else it throws and the screen silently stays on
+   * the OTP step (the 08:06 video). The reset call X0 sends ONLY
+   * {user_id:int, new_password} — no email, no otp — so reset accepts
+   * that shape too and requires the OTP row to have been verified. */
   'POST /password_reset_secure.php': function (req, res, body, raw) {
     if (req.headers['x-signature']) {
       var v = verifyHmac(req, '/password_reset_secure.php', raw);
       if (!v.ok) { return errJson(res, 401, 'Invalid signature', { error_code: 'INVALID_SIGNATURE' }); }
     }
+    var action = String(body.action || (body.user_id != null && body.new_password
+      ? 'reset_password'
+      : (body.otp ? (body.new_password ? 'reset_password' : 'verify_otp') : 'send_otp')));
+    /* App reset call: {user_id:int, new_password} only. Resolve the int
+     * (numId of the string uid, same scan authUserFlexible uses) and
+     * require the OTP row to have been verified by verify_otp. */
+    if (action === 'reset_password' && body.user_id != null && !body.email && !body.otp) {
+      var nid = parseInt(body.user_id, 10);
+      if (isNaN(nid)) { return errJson(res, 400, 'Invalid user'); }
+      return dbList('/users').then(function (all) {
+        var u = null;
+        for (var i = 0; i < all.length; i++) { if (numId(all[i].id) === nid) { u = all[i]; break; } }
+        if (!u) { return errJson(res, 404, 'User not found'); }
+        var key = '/reset_otps/' + safeKey(u.id);
+        return dbGet(key).then(function (rec) {
+          if (!rec || !rec.otp || rec.expires_at < nowMs() || !rec.verified) {
+            return errJson(res, 400, 'Session expired. Please verify OTP again',
+              { error_code: 'SESSION_EXPIRED' });
+          }
+          var np = String(body.new_password || body.password || '');
+          if (np.length < 6) {
+            return errJson(res, 400, 'Password must be at least 6 characters long',
+              { error_code: 'PASSWORD_MIN_LENGTH' });
+          }
+          u.password_hash = hashPassword(np);
+          return saveUser(u).then(function () {
+            return dbDelete(key).then(function () {
+              audit('auth.password_reset', u.id, 'password reset via OTP');
+              ok(res, { message: 'Password updated successfully' });
+            });
+          });
+        });
+      });
+    }
     var email = String(body.email || body.username || '').trim();
-    var action = String(body.action || (body.otp ? (body.new_password ? 'reset_password' : 'verify_otp') : 'send_otp'));
     if (!email) { return errJson(res, 400, 'Email is required'); }
     var lookup = body.username && !body.email ? findUserByName(email) : findUserByEmail(email);
     return lookup.then(function (u) {
@@ -855,7 +894,15 @@ var userHandlers = {
         if (String(body.otp || '') !== String(rec.otp)) {
           return errJson(res, 400, 'Invalid OTP');
         }
-        if (action === 'verify_otp') { return ok(res, { message: 'OTP verified' }); }
+        if (action === 'verify_otp') {
+          /* Q0 requires user_id (int) + username (string) on success.
+           * Mark the row verified so the app's user_id-only reset call
+           * (X0) can proceed. */
+          rec.verified = true; rec.verified_at = nowMs();
+          return dbPut(key, rec).then(function () {
+            ok(res, { message: 'OTP verified', user_id: numId(u.id), username: u.username });
+          });
+        }
         var np = String(body.new_password || body.password || '');
         if (np.length < 6) {
           return errJson(res, 400, 'Password must be at least 6 characters long',
