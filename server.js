@@ -5806,16 +5806,24 @@ var adminHandlers = {
       var query = String(body.query || '').trim();
       if (!query) { return errJson(res, 400, 'query is required'); }
       var ql = query.toLowerCase();
+      /* v3.1: Bengali + English keyword matcher. */
+      var has = function () {
+        for (var hi = 0; hi < arguments.length; hi++) {
+          if (ql.indexOf(arguments[hi]) >= 0) { return true; }
+        }
+        return false;
+      };
       var unknown = function () {
         ok(res, { answer: 'I can answer from live data about users, matches, deposits, withdrawals, revenue, pending items, tickets, tournaments and security events. Try e.g. "revenue today", "pending deposits", "suspicious user <username>" or "why is deposit <txnid> pending".',
-          suggestions: ['revenue today', 'pending deposits', 'pending withdrawals', 'new users today', 'open tickets', 'failed logins'],
+          suggestions: ['revenue today', 'pending deposits', 'pending withdrawals', 'new users today', 'open tickets', 'failed logins', 'forecast next 7 days', 'top users', 'pending money', 'peak hours', 'churn risk', 'best match'],
           rows: [], module: 'dashboard' });
       };
       return Promise.all([dbList('/users'), dbList('/matches'), dbList('/deposits'),
         dbList('/withdrawals'), dbList('/transactions'), dbList('/tickets'),
-        dbList('/security_events'), dbList('/tournaments')]).then(function (r) {
+        dbList('/security_events'), dbList('/tournaments'),
+        dbList('/participations'), dbList('/sessions')]).then(function (r) {
         var users = r[0], matches = r[1], deps = r[2], wds = r[3], txs = r[4],
-          tickets = r[5], secs = r[6], trns = r[7];
+          tickets = r[5], secs = r[6], trns = r[7], parts = r[8], sessions = r[9];
         var todayStr = dateStr(new Date());
         var findUser = function () {
           for (var i = 0; i < users.length; i++) {
@@ -5852,7 +5860,7 @@ var adminHandlers = {
             rows: [matchPublic(m, true)], module: 'matches' });
         }
         /* "why is deposit X pending" — match a txnid or deposit id. */
-        if (ql.indexOf('why') >= 0 && (ql.indexOf('deposit') >= 0 || ql.indexOf('withdraw') >= 0)) {
+        if ((ql.indexOf('why') >= 0 || ql.indexOf('কেন') >= 0) && (ql.indexOf('deposit') >= 0 || ql.indexOf('ডিপোজিট') >= 0 || ql.indexOf('withdraw') >= 0 || ql.indexOf('উইথড্র') >= 0)) {
           var hit = null;
           deps.forEach(function (d) {
             if (String(d.txnid || '').toLowerCase() && ql.indexOf(String(d.txnid).toLowerCase()) >= 0) { hit = d; }
@@ -5874,7 +5882,133 @@ var adminHandlers = {
             rows: pend.slice(0, 10), module: 'deposits' });
           return;
         }
-        if (ql.indexOf('revenue') >= 0) {
+        /* v3.1 new intents — specific before generic. */
+        if (has('forecast', 'পূর্বাভাস', 'next 7 days', 'next week', 'আগামী ৭ দিন', 'আগামী সাত দিন')) {
+          var fc = assistantForecastData(deps, txs, users);
+          ok(res, { answer: 'Next 7 days (trend projection, not a promise): about ৳' + fc.forecast.revenue_total +
+            ' revenue and about ' + fc.forecast.users_total + ' new users. Daily revenue trend: ' +
+            (fc.slope_revenue_per_day >= 0 ? '+' : '') + fc.slope_revenue_per_day + ' ৳/day (' + fc.trend + ').',
+            rows: fc.forecast.days.map(function (d, i) {
+              return { date: d, revenue: fc.forecast.revenue[i], new_users: fc.forecast.new_users[i] };
+            }), module: 'assistant' });
+          return;
+        }
+        if (has('top user', 'top users', 'সেরা ইউজার', 'টপ ইউজার', 'best user')) {
+          var ltvRows = users.map(function (u) {
+            var dep = sumAmt(deps, function (d) { return d.user_id === u.id && d.status === 'approved'; });
+            var wd = sumAmt(wds, function (w) { return w.user_id === u.id && w.status === 'approved'; });
+            return { username: u.username, user_id: u.id, ltv: dep - wd, deposits: dep, withdrawals: wd };
+          }).sort(function (a, b) { return b.ltv - a.ltv; }).slice(0, 5);
+          ok(res, { answer: 'Top users by lifetime value: ' + ltvRows.map(function (x, i) {
+            return (i + 1) + '. ' + x.username + ' (৳' + x.ltv + ')';
+          }).join(', ') + '.',
+            rows: ltvRows, module: 'users' });
+          return;
+        }
+        if (has('pending money', 'পেন্ডিং টাকা', 'waiting money', 'pending amount')) {
+          var pd2 = deps.filter(function (d) { return d.status === 'pending'; });
+          var pw2 = wds.filter(function (w) { return w.status === 'pending'; });
+          ok(res, { answer: 'Money waiting on you right now: ৳' + (sumAmt(pd2) + sumAmt(pw2)) +
+            ' total — ৳' + sumAmt(pd2) + ' in ' + pd2.length + ' pending deposit(s) and ৳' +
+            sumAmt(pw2) + ' in ' + pw2.length + ' pending withdrawal(s).',
+            rows: [], module: 'deposits' });
+          return;
+        }
+        if (has('starting soon', 'starts soon', 'শীঘ্রই ম্যাচ', 'শুরু হচ্ছে', 'upcoming match', 'next match')) {
+          var soon = matches.filter(function (m) {
+            if (m.status !== 'upcoming') { return false; }
+            var t = parseMatchTime(m.timeanddate || '');
+            return !isNaN(t) && t > Date.now() && t < Date.now() + 24 * 3600000;
+          }).sort(function (a, b) { return parseMatchTime(a.timeanddate) - parseMatchTime(b.timeanddate); });
+          ok(res, { answer: soon.length ? soon.length + ' match(es) start in the next 24 hours. First: ' +
+            (soon[0].matchtitle || soon[0].title || '') + ' #' + soon[0].matchno + ' at ' + (soon[0].timeanddate || '') + '.' :
+            'No match starts in the next 24 hours.',
+            rows: soon.slice(0, 10).map(function (x) { return matchPublic(x, true); }), module: 'matches' });
+          return;
+        }
+        if (has('best match', 'সেরা ম্যাচ', 'top match')) {
+          var ranked = matches.filter(function (m) {
+            return m.status !== 'deleted' && int(m.slots, m.limit_players || 0) > 0;
+          }).map(function (m) {
+            var s2 = int(m.slots, m.limit_players || 0);
+            return { m: m, fill: int(m.joined, 0) / s2, rev: num(m.entryfee, 0) * int(m.joined, 0) };
+          }).sort(function (a, b) { return b.fill - a.fill; });
+          if (!ranked.length) {
+            ok(res, { answer: 'No matches with slots yet.', rows: [], module: 'matches' });
+            return;
+          }
+          var bm = ranked[0];
+          ok(res, { answer: 'Best match by fill rate: ' + (bm.m.matchtitle || bm.m.title || '') + ' #' + bm.m.matchno +
+            ' — ' + Math.round(bm.fill * 100) + '% full (' + int(bm.m.joined, 0) + '/' +
+            int(bm.m.slots, bm.m.limit_players || 0) + '), revenue ৳' + bm.rev + '.',
+            rows: [matchPublic(bm.m, true)], module: 'matches' });
+          return;
+        }
+        if (has('churn', 'inactive', 'নিষ্ক্রিয়', 'খেলেনি', 'not played', 'silent user')) {
+          return loadIntelData().then(function (D) {
+            var ch = assistantChurnList(D);
+            ok(res, { answer: ch.length ? ch.length + ' user(s) have been silent for 14+ days. Highest LTV among them: ' +
+              ch[0].username + ' (৳' + ch[0].ltv + ', silent ' + ch[0].days_silent + ' days).' :
+              'No user has been silent for 14+ days.',
+              rows: ch, module: 'users' });
+          });
+        }
+        if (has('peak hour', 'peak hours', 'busiest', 'পিক', 'ব্যস্ত')) {
+          var hrs = [];
+          for (var hi = 0; hi < 24; hi++) { hrs.push(0); }
+          parts.forEach(function (p) { var h = dhakaHour(p.join_time || p.created_at); if (h >= 0) { hrs[h]++; } });
+          deps.forEach(function (d) { var h2 = dhakaHour(d.created_at); if (h2 >= 0) { hrs[h2]++; } });
+          var topH = hrs.map(function (n, i) { return { hour: i, count: n }; })
+            .sort(function (a, b) { return b.count - a.count; }).slice(0, 3);
+          var fmtH = function (h) { return (h < 10 ? '0' + h : '' + h) + ':00'; };
+          ok(res, { answer: 'Busiest hours (Dhaka time, joins + deposits): ' +
+            topH.map(function (t) { return fmtH(t.hour) + ' (' + t.count + ')'; }).join(', ') + '.',
+            rows: topH, module: 'assistant' });
+          return;
+        }
+        if (has('processing time', 'withdrawal time', 'উইথড্র সময়', 'কতক্ষণ লাগে', 'how long')) {
+          var procH = function (list) {
+            var hs = [];
+            list.forEach(function (x) {
+              if (x.status !== 'approved') { return; }
+              var a = Date.parse(String(x.created_at || ''));
+              var b2 = Date.parse(String(x.updated_at || ''));
+              if (!isNaN(a) && !isNaN(b2) && b2 >= a) { hs.push((b2 - a) / 3600000); }
+            });
+            hs.sort(function (a, b) { return a - b; });
+            if (!hs.length) { return null; }
+            var avg = hs.reduce(function (s, v) { return s + v; }, 0) / hs.length;
+            return { avg: Math.round(avg * 10) / 10, median: Math.round(hs[Math.floor(hs.length / 2)] * 10) / 10, n: hs.length };
+          };
+          var pw3 = procH(wds), pd3 = procH(deps);
+          ok(res, { answer: 'Withdrawal processing time (request to approval): ' +
+            (pw3 ? 'average ' + pw3.avg + 'h, median ' + pw3.median + 'h (' + pw3.n + ' approved).' : 'no approved withdrawals yet.') +
+            ' Deposits: ' + (pd3 ? 'average ' + pd3.avg + 'h, median ' + pd3.median + 'h (' + pd3.n + ' approved).' : 'no approved deposits yet.'),
+            rows: [], module: 'finance' });
+          return;
+        }
+        if (has('revenue this week', 'revenue week', 'weekly revenue', 'এই সপ্তাহের আয়', 'সাপ্তাহিক আয়')) {
+          var now2 = Date.now();
+          var wkRev = function (from, to) {
+            var dep = sumAmt(deps, function (d) {
+              var tt = Date.parse(String(d.created_at || ''));
+              return d.status === 'approved' && tt >= from && tt < to;
+            });
+            var fee = 0;
+            txs.forEach(function (t) {
+              var tt2 = Date.parse(String(t.created_at || ''));
+              if (t.type === 'match_join' && tt2 >= from && tt2 < to) { fee += Math.abs(num(t.amount, 0)); }
+            });
+            return dep + fee;
+          };
+          var cur = wkRev(now2 - 7 * 86400000, now2), prev = wkRev(now2 - 14 * 86400000, now2 - 7 * 86400000);
+          var chg = prev ? Math.round((cur - prev) / prev * 100) : (cur > 0 ? 100 : 0);
+          ok(res, { answer: 'Revenue this week: ৳' + cur + ' (last week ৳' + prev + ', ' +
+            (chg >= 0 ? '+' : '') + chg + '%).',
+            rows: [], module: 'finance' });
+          return;
+        }
+        if (ql.indexOf('revenue') >= 0 || ql.indexOf('আয়') >= 0 || ql.indexOf('ইনকাম') >= 0) {
           var depToday = sumAmt(deps, function (d) {
             return d.status === 'approved' && String(d.created_at || '').slice(0, 10) === todayStr;
           });
@@ -5893,7 +6027,7 @@ var adminHandlers = {
             rows: [], module: 'finance' });
           return;
         }
-        if (ql.indexOf('pending deposit') >= 0 || (ql.indexOf('pending') >= 0 && ql.indexOf('deposit') >= 0)) {
+        if (has('pending deposit', 'পেন্ডিং ডিপোজিট') || (has('pending', 'পেন্ডিং') && has('deposit', 'ডিপোজিট'))) {
           var pd = deps.filter(function (d) { return d.status === 'pending'; });
           var pdSum = sumAmt(pd);
           ok(res, { answer: 'There are ' + pd.length + ' pending deposit(s) totalling ৳' + pdSum + '. ' +
@@ -5901,13 +6035,13 @@ var adminHandlers = {
             rows: pd.slice(0, 10), module: 'deposits' });
           return;
         }
-        if (ql.indexOf('pending withdraw') >= 0 || (ql.indexOf('pending') >= 0 && ql.indexOf('withdraw') >= 0)) {
+        if (has('pending withdraw', 'পেন্ডিং উইথড্র') || (has('pending', 'পেন্ডিং') && has('withdraw', 'উইথড্র'))) {
           var pw = wds.filter(function (w) { return w.status === 'pending'; });
           ok(res, { answer: 'There are ' + pw.length + ' pending withdrawal(s) totalling ৳' + sumAmt(pw) + '.',
             rows: pw.slice(0, 10), module: 'withdrawals' });
           return;
         }
-        if (ql.indexOf('pending') >= 0) {
+        if (has('pending', 'পেন্ডিং')) {
           var allP = deps.filter(function (d) { return d.status === 'pending'; }).length +
             wds.filter(function (w) { return w.status === 'pending'; }).length;
           ok(res, { answer: 'Pending right now: ' + deps.filter(function (d) { return d.status === 'pending'; }).length +
@@ -5915,7 +6049,7 @@ var adminHandlers = {
             rows: [], module: 'deposits' });
           return;
         }
-        if (ql.indexOf('new user') >= 0 || ql.indexOf('new users') >= 0) {
+        if (has('new user', 'new users', 'নতুন ইউজার')) {
           var nu = users.filter(function (x) {
             return String(x.created_at || '').slice(0, 10) === todayStr;
           });
@@ -5923,14 +6057,14 @@ var adminHandlers = {
             rows: nu.slice(0, 10).map(publicUser), module: 'users' });
           return;
         }
-        if (ql.indexOf('user') >= 0) {
+        if (has('user', 'ইউজার')) {
           ok(res, { answer: 'Total users: ' + users.length + ' (' +
             users.filter(function (x) { return x.status === 'active'; }).length + ' active, ' +
             users.filter(function (x) { return x.status === 'banned'; }).length + ' banned).',
             rows: [], module: 'users' });
           return;
         }
-        if (ql.indexOf('match') >= 0) {
+        if (has('match', 'ম্যাচ')) {
           var live = matches.filter(function (x) { return x.status === 'live'; }).length;
           var upc = matches.filter(function (x) { return x.status === 'upcoming'; }).length;
           ok(res, { answer: 'Matches: ' + matches.length + ' total, ' + live + ' live, ' + upc +
@@ -5938,20 +6072,20 @@ var adminHandlers = {
             rows: matches.slice(0, 10).map(function (x) { return matchPublic(x, true); }), module: 'matches' });
           return;
         }
-        if (ql.indexOf('ticket') >= 0) {
+        if (has('ticket', 'টিকিট')) {
           var open = tickets.filter(function (t) { return t.status === 'open' || t.status === 'in_progress'; }).length;
           ok(res, { answer: 'Support tickets: ' + tickets.length + ' total, ' + open + ' open/in progress.',
             rows: tickets.slice(0, 10), module: 'support' });
           return;
         }
-        if (ql.indexOf('tournament') >= 0) {
+        if (has('tournament', 'টুর্নামেন্ট')) {
           ok(res, { answer: 'Tournaments: ' + trns.length + ' total (' +
             trns.filter(function (t) { return t.status === 'live'; }).length + ' live, ' +
             trns.filter(function (t) { return t.status === 'registration'; }).length + ' in registration).',
             rows: trns.slice(0, 10), module: 'tournaments' });
           return;
         }
-        if (ql.indexOf('failed login') >= 0 || ql.indexOf('login') >= 0) {
+        if (has('failed login', 'login', 'ব্যর্থ লগইন', 'লগইন')) {
           var failed = secs.filter(function (s) {
             return s.type === 'failed_login' && Date.parse(String(s.created_at || '')) > Date.now() - 24 * 3600 * 1000;
           }).length;
@@ -5960,14 +6094,14 @@ var adminHandlers = {
             module: 'security' });
           return;
         }
-        if (ql.indexOf('deposit') >= 0) {
+        if (has('deposit', 'ডিপোজিট')) {
           var depAppr = sumAmt(deps, function (d) { return d.status === 'approved'; });
           ok(res, { answer: 'Deposits: ' + deps.length + ' total, ' +
             deps.filter(function (d) { return d.status === 'pending'; }).length + ' pending, approved sum ৳' + depAppr + '.',
             rows: deps.slice(0, 10), module: 'deposits' });
           return;
         }
-        if (ql.indexOf('withdraw') >= 0) {
+        if (has('withdraw', 'উইথড্র')) {
           var wdAppr = sumAmt(wds, function (w) { return w.status === 'approved'; });
           ok(res, { answer: 'Withdrawals: ' + wds.length + ' total, ' +
             wds.filter(function (w) { return w.status === 'pending'; }).length + ' pending, approved sum ৳' + wdAppr + '.',
@@ -5975,6 +6109,69 @@ var adminHandlers = {
           return;
         }
         unknown();
+      });
+    });
+  },
+
+  /* ================= v3.1 §12.1 — ASSISTANT+ (forecast, insights, history) =================
+   * Read-only analytics over the same live rows; perm 'assistant'. */
+  'GET /admin/assistant/forecast.php': function (req, res) {
+    return requireAdmin(req, res, 'assistant').then(function (a) {
+      if (!a) { return; }
+      return Promise.all([dbList('/deposits'), dbList('/transactions'),
+        dbList('/users')]).then(function (r) {
+        ok(res, assistantForecastData(r[0], r[1], r[2]));
+      });
+    });
+  },
+  'GET /admin/assistant/insights.php': function (req, res) {
+    return requireAdmin(req, res, 'assistant').then(function (a) {
+      if (!a) { return; }
+      return assistantInsightsData().then(function (d) { ok(res, d); });
+    });
+  },
+  'GET /admin/assistant/history.php': function (req, res) {
+    return requireAdmin(req, res, 'assistant').then(function (a) {
+      if (!a) { return; }
+      return dbList('/assistant_history/' + safeKey(a.id)).then(function (rows) {
+        rows.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        ok(res, { history: rows.slice(0, 20) });
+      });
+    });
+  },
+  'POST /admin/assistant/history.php': function (req, res, body) {
+    return requireAdmin(req, res, 'assistant').then(function (a) {
+      if (!a) { return; }
+      var q = String(body.question || '').trim();
+      var ans = String(body.answer || '').trim();
+      if (!q) { return errJson(res, 400, 'question is required'); }
+      var id = uid('ah');
+      var row = { id: id, question: q.slice(0, 500), answer: ans.slice(0, 1000),
+        created_at: iso(), admin: a.username };
+      return dbPut('/assistant_history/' + safeKey(a.id) + '/' + id, row).then(function () {
+        return dbList('/assistant_history/' + safeKey(a.id)).then(function (rows) {
+          rows.sort(function (x, y) { return String(x.created_at || '').localeCompare(String(y.created_at || '')); });
+          var extra = rows.slice(0, Math.max(0, rows.length - 20));
+          var jobs = extra.map(function (x) {
+            return dbDelete('/assistant_history/' + safeKey(a.id) + '/' + safeKey(x.id));
+          });
+          return Promise.all(jobs).then(function () {
+            ok(res, { saved: row, message: 'History saved' });
+          });
+        });
+      });
+    });
+  },
+  'DELETE /admin/assistant/history.php': function (req, res) {
+    return requireAdmin(req, res, 'assistant').then(function (a) {
+      if (!a) { return; }
+      return dbList('/assistant_history/' + safeKey(a.id)).then(function (rows) {
+        var jobs = rows.map(function (x) {
+          return dbDelete('/assistant_history/' + safeKey(a.id) + '/' + safeKey(x.id));
+        });
+        return Promise.all(jobs).then(function () {
+          ok(res, { deleted: rows.length, message: 'History cleared' });
+        });
       });
     });
   },
@@ -6150,6 +6347,240 @@ var adminHandlers = {
     });
   }
 };
+
+/* ---------------- v3.1 §12.1 ASSISTANT+ HELPERS ----------------
+ * Forecast / insights / churn over the same live rows. Dates are UTC
+ * (same convention as the rest of the server); peak hours are Dhaka
+ * local (UTC+6). Forecast is a least-squares trend projection. */
+/* Dhaka hour (0-23) of an ISO timestamp (RTDB stores UTC ISO strings). */
+function dhakaHour(s) {
+  var t = Date.parse(String(s || ''));
+  if (isNaN(t)) { return -1; }
+  return new Date(t + 6 * 3600 * 1000).getUTCHours();
+}
+/* Least-squares linear regression on y[] (x = 0..n-1). */
+function linReg(y) {
+  var n = y.length, sx = 0, sy = 0, sxx = 0, sxy = 0;
+  for (var i = 0; i < n; i++) {
+    sx += i; sy += y[i]; sxx += i * i; sxy += i * y[i];
+  }
+  var den = n * sxx - sx * sx;
+  if (den === 0) { return { slope: 0, intercept: n ? sy / n : 0 }; }
+  var slope = (n * sxy - sx * sy) / den;
+  return { slope: slope, intercept: (sy - slope * sx) / n };
+}
+/* Next N UTC dates (YYYY-MM-DD) after today. */
+function nextNDays(n) {
+  var now = new Date();
+  var out = [];
+  for (var i = 1; i <= n; i++) {
+    out.push(dateStr(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + i))));
+  }
+  return out;
+}
+/* Daily revenue = approved deposits + entry fees (match_join tx). */
+function dailyRevenueSeries(deps, txs, days) {
+  return days.map(function (d) {
+    var dep = sumAmt(deps, function (x) {
+      return x.status === 'approved' && String(x.created_at || '').slice(0, 10) === d;
+    });
+    var fee = 0;
+    (txs || []).forEach(function (t) {
+      if (t.type === 'match_join' && String(t.created_at || '').slice(0, 10) === d) {
+        fee += Math.abs(num(t.amount, 0));
+      }
+    });
+    return dep + fee;
+  });
+}
+function dailyUsersSeries(users, days) {
+  return days.map(function (d) {
+    var n = 0;
+    users.forEach(function (u) {
+      if (String(u.created_at || '').slice(0, 10) === d) { n++; }
+    });
+    return n;
+  });
+}
+function assistantForecastData(deps, txs, users) {
+  var days = lastNDays(14);
+  var rev = dailyRevenueSeries(deps, txs, days);
+  var usr = dailyUsersSeries(users, days);
+  var rr = linReg(rev), ru = linReg(usr);
+  var fDays = nextNDays(7), fRev = [], fUsr = [];
+  for (var i = 0; i < 7; i++) {
+    fRev.push(Math.max(0, Math.round(rr.intercept + rr.slope * (14 + i))));
+    fUsr.push(Math.max(0, Math.round(ru.intercept + ru.slope * (14 + i))));
+  }
+  var trend = rr.slope > 50 ? 'up' : (rr.slope < -50 ? 'down' : 'flat');
+  return { days: days, revenue: rev, new_users: usr,
+    forecast: { days: fDays, revenue: fRev, new_users: fUsr,
+      revenue_total: fRev.reduce(function (a, b) { return a + b; }, 0),
+      users_total: fUsr.reduce(function (a, b) { return a + b; }, 0) },
+    slope_revenue_per_day: Math.round(rr.slope),
+    slope_users_per_day: Math.round(ru.slope * 10) / 10,
+    trend: trend,
+    note: 'Trend projection from the last 14 days — not a promise.' };
+}
+/* Churn: last activity (session / participation / transaction) more than
+ * 14 days ago, or never active and created more than 14 days ago.
+ * Top 10 by LTV. */
+function assistantChurnList(D) {
+  var out = [];
+  var cutoff = Date.now() - 14 * 24 * 3600 * 1000;
+  D.users.forEach(function (u) {
+    var st = computeUserStats(u, D);
+    var last = Date.parse(String(st.last_active_at || ''));
+    var silent = isNaN(last)
+      ? (Date.parse(String(u.created_at || '')) < cutoff)
+      : (last < cutoff);
+    if (!silent) { return; }
+    var daysSilent = isNaN(last)
+      ? Math.floor((Date.now() - Date.parse(String(u.created_at || ''))) / 86400000)
+      : Math.floor((Date.now() - last) / 86400000);
+    out.push({ username: u.username, user_id: u.id, ltv: st.ltv,
+      engagement: st.engagement, last_active_at: st.last_active_at || '',
+      days_silent: daysSilent, joins: st.joins });
+  });
+  out.sort(function (x, y) { return y.ltv - x.ltv; });
+  return out.slice(0, 10);
+}
+/* Combined insights payload for the assistant dashboard cards. */
+function assistantInsightsData() {
+  return Promise.all([loadIntelData(), dbList('/matches'),
+    dbList('/security_events')]).then(function (r) {
+    var D = r[0], matches = r[1], secs = r[2];
+    var users = D.users, deps = D.deps, wds = D.wds, txs = D.txs, parts = D.parts;
+    var now = Date.now();
+    /* Peak hours (Dhaka): joins + deposits per hour. */
+    var hours = [];
+    for (var h = 0; h < 24; h++) { hours.push(0); }
+    parts.forEach(function (p) { var hh = dhakaHour(p.join_time || p.created_at); if (hh >= 0) { hours[hh]++; } });
+    deps.forEach(function (d) { var hh2 = dhakaHour(d.created_at); if (hh2 >= 0) { hours[hh2]++; } });
+    var topHours = hours.map(function (n, i) { return { hour: i, count: n }; })
+      .sort(function (a, b) { return b.count - a.count; }).slice(0, 3);
+    /* Match ranking: fill rate + revenue (entryfee x joined). */
+    var ranked = matches.filter(function (m) {
+      return m.status !== 'deleted' && int(m.slots, m.limit_players || 0) > 0;
+    }).map(function (m) {
+      var slots = int(m.slots, m.limit_players || 0);
+      var joined = int(m.joined, 0);
+      return { matchno: m.matchno, title: m.matchtitle || m.title || '',
+        fill_pct: Math.round(joined / slots * 100), joined: joined, slots: slots,
+        revenue: num(m.entryfee, 0) * joined, status: m.status || '' };
+    });
+    var best = ranked.slice().sort(function (a, b) { return b.fill_pct - a.fill_pct; }).slice(0, 5);
+    var worst = ranked.slice().sort(function (a, b) { return a.fill_pct - b.fill_pct; }).slice(0, 5);
+    /* Payment method share (deposits + withdrawals). */
+    var methodShare = function (list) {
+      var by = {};
+      list.forEach(function (x) {
+        var m = String(x.method || 'other');
+        by[m] = by[m] || { method: m, approved: 0, rejected: 0, pending: 0, approved_sum: 0 };
+        if (x.status === 'approved') { by[m].approved++; by[m].approved_sum += num(x.amount, 0); }
+        else if (x.status === 'rejected') { by[m].rejected++; }
+        else if (x.status === 'pending') { by[m].pending++; }
+      });
+      return Object.keys(by).map(function (k) {
+        var b = by[k];
+        var dec = b.approved + b.rejected;
+        b.success_pct = dec ? Math.round(b.approved / dec * 100) : 0;
+        return b;
+      }).sort(function (a, b) { return (b.approved + b.rejected + b.pending) - (a.approved + a.rejected + a.pending); });
+    };
+    /* Pending money. */
+    var pd = deps.filter(function (d) { return d.status === 'pending'; });
+    var pw = wds.filter(function (w) { return w.status === 'pending'; });
+    var oldestPd = pd.length ? Math.min.apply(null, pd.map(function (d) {
+      return Date.parse(String(d.created_at || ''));
+    })) : 0;
+    var pendingMoney = { deposits_count: pd.length, deposits_sum: sumAmt(pd),
+      withdrawals_count: pw.length, withdrawals_sum: sumAmt(pw),
+      total_waiting: sumAmt(pd) + sumAmt(pw),
+      oldest_pending_hours: oldestPd ? Math.max(0, Math.round((now - oldestPd) / 3600000)) : 0 };
+    /* Growth: last 7d vs previous 7d. */
+    var inWin = function (x, from, to) {
+      var t = Date.parse(String(x.created_at || ''));
+      return t >= from && t < to;
+    };
+    var w1from = now - 7 * 86400000, w2from = now - 14 * 86400000;
+    var revIn = function (from, to) {
+      var dep = sumAmt(deps, function (d) { return d.status === 'approved' && inWin(d, from, to); });
+      var fee = 0;
+      txs.forEach(function (t) {
+        if (t.type === 'match_join' && inWin(t, from, to)) { fee += Math.abs(num(t.amount, 0)); }
+      });
+      return dep + fee;
+    };
+    var pct = function (cur, prev) {
+      if (!prev) { return cur > 0 ? 100 : 0; }
+      return Math.round((cur - prev) / prev * 100);
+    };
+    var gNew1 = users.filter(function (u) { return inWin(u, w1from, now); }).length;
+    var gNew2 = users.filter(function (u) { return inWin(u, w2from, w1from); }).length;
+    var gRev1 = revIn(w1from, now), gRev2 = revIn(w2from, w1from);
+    var gJoin1 = parts.filter(function (p) { return inWin(p, w1from, now); }).length;
+    var gJoin2 = parts.filter(function (p) { return inWin(p, w2from, w1from); }).length;
+    var growth = { new_users: { this_week: gNew1, last_week: gNew2, pct: pct(gNew1, gNew2) },
+      revenue: { this_week: gRev1, last_week: gRev2, pct: pct(gRev1, gRev2) },
+      joins: { this_week: gJoin1, last_week: gJoin2, pct: pct(gJoin1, gJoin2) } };
+    /* Smart alerts with the exact rows behind each one. */
+    var alerts = [];
+    var txnGroups = {};
+    deps.forEach(function (d) {
+      var k = String(d.txnid || '').toLowerCase();
+      if (!k) { return; }
+      (txnGroups[k] = txnGroups[k] || []).push(d);
+    });
+    Object.keys(txnGroups).forEach(function (k) {
+      if (txnGroups[k].length > 1) {
+        alerts.push({ severity: 'critical',
+          text: 'Duplicate TrxID "' + k + '" used in ' + txnGroups[k].length + ' deposits.',
+          rows: txnGroups[k].slice(0, 5) });
+      }
+    });
+    var failed24 = secs.filter(function (s) {
+      return s.type === 'failed_login' && Date.parse(String(s.created_at || '')) > now - 86400000;
+    });
+    if (failed24.length > 5) {
+      alerts.push({ severity: 'critical',
+        text: 'Failed admin logins in the last 24h: ' + failed24.length + '.',
+        rows: failed24.slice(0, 5) });
+    }
+    var oldPend = pd.filter(function (d) {
+      return Date.parse(String(d.created_at || '')) < now - 2 * 3600000;
+    });
+    if (oldPend.length) {
+      alerts.push({ severity: 'warning',
+        text: oldPend.length + ' deposit(s) pending for more than 2 hours.',
+        rows: oldPend.slice(0, 5) });
+    }
+    var bigRefund = txs.filter(function (t) {
+      return t.type === 'refund' && Math.abs(num(t.amount, 0)) >= 5000 &&
+        Date.parse(String(t.created_at || '')) > now - 7 * 86400000;
+    });
+    if (bigRefund.length) {
+      alerts.push({ severity: 'warning',
+        text: bigRefund.length + ' refund(s) of ৳5000+ in the last 7 days.',
+        rows: bigRefund.slice(0, 5) });
+    }
+    var soonNoRoom = matches.filter(function (m) {
+      if (m.status !== 'upcoming' || (m.room_id || '')) { return false; }
+      var t = parseMatchTime(m.timeanddate || '');
+      return !isNaN(t) && t > now && t < now + 3600000;
+    });
+    if (soonNoRoom.length) {
+      alerts.push({ severity: 'warning',
+        text: soonNoRoom.length + ' match(es) start within 1 hour but have no Room ID yet.',
+        rows: soonNoRoom.slice(0, 5).map(function (m) { return matchPublic(m, true); }) });
+    }
+    return { peak_hours: { hours: hours, top: topHours },
+      churn: assistantChurnList(D),
+      match_ranking: { best: best, worst: worst },
+      method_share: { deposits: methodShare(deps), withdrawals: methodShare(wds) },
+      pending_money: pendingMoney, growth: growth, alerts: alerts };
+  });
+}
 
 /* ---------------- v3.0 §2/§4/§12 SHARED HELPERS ----------------
  * All v3 intel/finance/assistant endpoints read the same live rows;
