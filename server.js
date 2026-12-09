@@ -218,6 +218,17 @@ function genImageFilename(slot) {
 /* ---------------- utils ---------------- */
 function nowMs() { return Date.now(); }
 function iso() { return new Date().toISOString(); }
+/* Format an ISO timestamp as Dhaka "YYYY-MM-DD HH:mm" for display (the
+ * My Matches screen shows join_time as plain text). Returns '' for empty
+ * input and the raw string when unparseable — never throws. */
+function fmtJoinTime(s) {
+  if (!s) { return ''; }
+  var d = new Date(String(s));
+  if (isNaN(d.getTime())) { return String(s); }
+  var k = new Date(d.getTime() + 6 * 3600 * 1000);
+  function p2(n) { return (n < 10 ? '0' : '') + n; }
+  return k.getUTCFullYear() + '-' + p2(k.getUTCMonth() + 1) + '-' + p2(k.getUTCDate()) + ' ' + p2(k.getUTCHours()) + ':' + p2(k.getUTCMinutes());
+}
 function uid(prefix) {
   return prefix + '_' + nowMs().toString(36) + '_' + crypto.randomBytes(6).toString('hex');
 }
@@ -1143,13 +1154,33 @@ var userHandlers = {
         var ids = {};
         mine.forEach(function (p) { ids[p.match_id] = p; });
         return dbList('/matches').then(function (ms) {
-          var out = ms.filter(function (m) { return ids[m.id]; }).map(function (m) {
-            var p = ids[m.id];
-            var mp = matchPublic(m);
-            mp.joined_at = p.created_at; mp.player_names = p.player_names || [];
-            return mp;
+          return dbList('/results').then(function (rs) {
+            /* Prize won by this user per matchno, from published results. */
+            var wonByMatch = {};
+            rs.forEach(function (r) {
+              (r.winners || []).forEach(function (w) {
+                if ((w.username || w.player_name || '') === u.username) {
+                  wonByMatch[String(r.matchno)] = num(w.prize || w.amount || 0, 0);
+                }
+              });
+            });
+            var out = ms.filter(function (m) { return ids[m.id]; }).map(function (m) {
+              var p = ids[m.id];
+              var mp = matchPublic(m);
+              mp.joined_at = p.created_at; mp.player_names = p.player_names || [];
+              /* My Matches model (y4/w.a) REQUIRES join_time (string),
+               * amount_paid (int) and wonamount (int) via THROWING getters —
+               * when any is missing the parser returns null, the fragment
+               * adds null to the list, and the adapter NPE-crashes the app
+               * on bind (proven by smali audit 2026-12-09). These three
+               * fields must always be present with the exact types. */
+              mp.join_time = fmtJoinTime(p.join_time || p.created_at || '');
+              mp.amount_paid = num(p.entry_fee, num(m.entryfee, 0));
+              mp.wonamount = num(wonByMatch[String(m.matchno)], 0);
+              return mp;
+            });
+            ok(res, { matches: out, total: out.length });
           });
-          ok(res, { matches: out, total: out.length });
         });
       });
     });
