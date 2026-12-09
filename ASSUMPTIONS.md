@@ -70,17 +70,26 @@ refresh call sites (`/auth_login.php`, `/auth_refresh.php`).
    automatic verification, but no merchant API exists in the APK and the
    original server-side mechanism is unknown. Deposits stay `pending` until
    an admin approves. This is a deliberate, documented deviation.
-5. **Password reset sends the OTP by Elastic Email (HTTPS API).** The OTP is generated
+5. **Password reset sends the OTP by EmailUX (deliver API, HTTPS).** The OTP is generated
    and stored server-side and emailed via POST
-   https://api.elasticemail.com/v2/email/send (form-encoded, API key,
-   `ELASTICEMAIL_API_KEY`, Render env only) from the verified sender
-   address (default rifat1231234567809368@gmail.com). It is returned in
-   the response ONLY when `KBD_DEV_OTP=1`. The multi-step shape
-   (`action: send_otp | verify_otp | reset_password`) is assumed; the
-   server also infers the step from the fields present. (Gmail SMTP was
-   the sender 2026-12-08 18:28–19:30, then abandoned — Render egress
-   blocks outbound SMTP, see the dated section at the end of this file;
-   Mailjet before it, then Brevo.)
+   https://render.emailux.com/v1/deliver (JSON body
+   `{experienceId, channel:'email', channelData:{toEmail, fromEmail,
+   fromEmailName}, data:{otp}}`, headers `x-api-key` + `x-provider: smtp`,
+   `EMAILUX_API_KEY`, Render env only) from the connected sender
+   address (default rifat1231234567809368@gmail.com). The subject/body
+   live in the Email Studio template (experienceId
+   kbd_esports_password_reset_otp), so the backend sends only the OTP.
+   It is returned in the response ONLY when `KBD_DEV_OTP=1`. The
+   multi-step shape (`action: send_otp | verify_otp | reset_password`)
+   is assumed; the server also infers the step from the fields present.
+   (Provider history 2026-12-08: Mailjet, then Brevo (verification email
+   never arrived, abandoned), then Gmail SMTP (Render egress blocks
+   outbound SMTP, see the dated section at the end of this file), then
+   Elastic Email (account requires payment-card verification, user has
+   no card), then Brevo again (verification email never arrived a second
+   time — DEAD), now EmailUX 2026-12-09: Gmail SMTP account connected
+   in EmailUX, API key + template live. The API key is bound to the
+   SMTP account, so `x-provider` MUST be `smtp`, never `gmail`.)
 6. **Leaderboard scoring**: all-time ranks by `wallet.amountwon`, monthly by
    `wallet.monthly_won`, which is accumulated on every prize payout. Note:
    `monthly_won` is never reset — a monthly reset job (or an admin action)
@@ -608,7 +617,9 @@ made a blank dialog with only an Okay button.
   blocking outbound SMTP, not a password or timeout problem — the App
   Password was never the issue (auth is never reached when connect fails).
   Direct SMTP from this Render service cannot work.
-- ELASTIC EMAIL IS THE LIVE PATH NOW: free account for
+- ELASTIC EMAIL WAS THE LIVE PATH 2026-12-08 19:35–~22:30 (abandoned —
+  its account requires payment-card verification before it can send,
+  and the user has no card): free account for
   rifat1231234567809368@gmail.com (Md Rifat), account activated, sender
   rifat1231234567809368@gmail.com Verified, API key "KBD Esports OTP"
   with "Send email via HTTP" permission. No API key value is recorded
@@ -652,3 +663,126 @@ made a blank dialog with only an Okay button.
   404. All test rows wiped afterwards — verified clean. Real delivery
   to a live inbox is NOT yet verified — after the env vars + deploy,
   send one real OTP and confirm it arrives before telling users it works.
+
+- BREVO IS THE LIVE PATH NOW (2026-12-08 ~22:30, prepared, NOT yet
+  deployed): Brevo signup was retried 2026-12-08 evening (first attempt
+  earlier that day failed because its verification email never arrived).
+  Brevo's free plan (300 emails/day, no card) allows a Gmail address as
+  a verified sender, and its HTTPS API (port 443) is not blocked by
+  Render egress. Elastic Email is abandoned — its real OTP test
+  2026-12-08 19:37:40 failed 502 EMAIL_SEND_FAILED because the account
+  requires payment-card verification.
+- FIX: `sendOtpEmail` now sends via the Brevo SMTP API v3
+  (POST https://api.brevo.com/v3/smtp/email, JSON body
+  {sender:{email,name}, to:[{email}], subject, htmlContent,
+  textContent}, header "api-key: <key>"), zero new deps (Node built-in
+  `https` only). Brevo answers 201 with {"messageId": "..."} on success;
+  any non-2xx is a failure. The Elastic Email client code (form-encoded
+  POST to api.elasticemail.com/v2/email/send) is removed entirely. Same
+  Bengali subject 'KBD Esports — পাসওয়ার্ড রিসেট কোড', body with the
+  6-digit code + 10-minute expiry. OTP generation, storage, expiry,
+  verify_otp and reset_password are unchanged.
+- HONEST FAILURE (unchanged): provider failure -> 502 `EMAIL_SEND_FAILED`
+  with one `[brevo] send failed status=<http status> reply=<API
+  response text>` log line (API key and OTP never logged); no
+  BREVO_API_KEY set -> 502 `EMAIL_NOT_CONFIGURED`; stored OTP row
+  dropped on failure (delete awaited before answering); OTP never in the
+  response in production (KBD_DEV_OTP=1 behaviour unchanged, testing only).
+- ENV (Render): `BREVO_API_KEY` (required), `BREVO_FROM`
+  (default rifat1231234567809368@gmail.com — must be the verified sender),
+  `BREVO_FROM_NAME` (default 'KBD Esports'), `BREVO_API_URL`
+  (tests only). Old `ELASTICEMAIL_*` vars are no longer read by server.js
+  and should be removed from Render (or left unset — they are ignored).
+- STILL NEEDED BEFORE IT WORKS LIVE: Brevo account must finish signup +
+  sender verification, then set BREVO_API_KEY (+ FROM / FROM_NAME) in
+  Render, deploy this commit, then send one real OTP to a test account
+  and confirm it arrives in the inbox before telling users it works.
+  Until the key is set, live `send_otp` answers 502
+  `EMAIL_NOT_CONFIGURED`.
+- TESTED 2026-12-08 (test_brevo.js, local server on port 3102,
+  stub Brevo API on 127.0.0.1:4005/v3/smtp/email, live RTDB,
+  test users bv_test_user / bv_fail_user): 41/41 checks passed —
+  register -> send_otp (stub received exactly one JSON request, correct
+  to[0].email/sender.email/sender.name/Bengali subject/api-key header,
+  6-digit code in textContent + htmlContent matching the stored OTP, no
+  OTP leak in the response, no API key or OTP in the server log) ->
+  verify_otp -> reset_password -> login with new password OK / old
+  password 401; API failure (400 and 500) -> 502 EMAIL_SEND_FAILED with
+  `[brevo] send failed status=...` logged, no OTP leak, OTP row
+  dropped; no API key -> 502 EMAIL_NOT_CONFIGURED; unknown email still
+  404. All test rows wiped afterwards — verified clean. Real delivery
+  to a live inbox is NOT yet verified — after the env vars + deploy,
+  send one real OTP and confirm it arrives before telling users it works.
+  No real Brevo send was attempted in these tests (no API key exists yet).
+
+## 2026-12-09 07:35 — Forgot-password OTP email: Brevo ABANDONED (dead), EmailUX wired in (send_otp)
+
+- WHY THE SWITCH: Brevo is DEAD — its verification email never arrived
+  a second time (2026-12-08 evening retry, incl. a resend), so no Brevo
+  account or API key ever existed. The local server.js still held the
+  undeployed Brevo sender rewrite; it is replaced here, not deployed.
+  Elastic Email (the deployed live sender, commit b81ea82c) cannot send
+  without payment-card verification and the user has no card.
+- EMAILUX SETUP (done 2026-12-09 07:21–07:31, by the user in his own
+  browser + the agent): EmailUX account exists (Md Rifat, Rifat Gmail,
+  signed in via Google); Gmail OAuth is BLOCKED (Google: 'emailux.com
+  has not completed the Google verification process', Error 403
+  access_denied; personal @gmail.com cannot use the Workspace admin
+  steps). Gmail SMTP account CONNECTED in EmailUX (smtp.gmail.com:465
+  SSL, sender KBD Esports, Rifat Gmail) via a user-generated Gmail App
+  Password; 'SMTP connection verified' + Connect & Save OK; Default
+  SMTP sender = Rifat Gmail. API key 'KBD Esports OTP' created and
+  saved into Render env (EMAILUX_API_KEY, EMAILUX_FROM, EMAILUX_FROM_NAME;
+  Save only, no deploy yet). Template LIVE in Email Studio: experienceId
+  kbd_esports_password_reset_otp (v1), subject 'KBD Esports — পাসওয়ার্ড
+  রিসেট কোড', body Bengali with the {{ otp }} variable.
+- FIX: `sendOtpEmail` now sends via the EmailUX deliver API
+  (POST https://render.emailux.com/v1/deliver, JSON body
+  {experienceId, channel:'email', channelData:{toEmail, fromEmail,
+  fromEmailName}, data:{otp}}, headers 'x-api-key: <key>' and
+  'x-provider: smtp'), zero new deps (Node built-in `https` only).
+  EmailUX answers 200 with {"ok":true,"message":"..."} on success; any
+  non-2xx is a failure. The Brevo client code (POST to
+  api.brevo.com/v3/smtp/email, buildOtpContent subject/body builder) is
+  removed entirely — the subject/body now live in the Email Studio
+  template and the backend sends only data.otp. OTP generation, storage,
+  expiry, verify_otp and reset_password are unchanged.
+- KEY CAVEAT: the API key is bound to the SMTP sending account and is
+  rejected for Gmail delivery — the request MUST use header
+  'x-provider: smtp', never 'gmail'. The stub test asserts this
+  (check A13).
+- HONEST FAILURE (unchanged): provider failure -> 502 `EMAIL_SEND_FAILED`
+  with one `[emailux] send failed status=<http status> reply=<API
+  response text>` log line (API key and OTP never logged); no
+  EMAILUX_API_KEY set -> 502 `EMAIL_NOT_CONFIGURED`; stored OTP row
+  dropped on failure (delete awaited before answering); OTP never in the
+  response in production (KBD_DEV_OTP=1 behaviour unchanged, testing only).
+- ENV (Render): `EMAILUX_API_KEY` (required — already set 2026-12-09),
+  `EMAILUX_FROM` (default rifat1231234567809368@gmail.com — must match
+  the connected sender), `EMAILUX_FROM_NAME` (default 'KBD Esports'),
+  `EMAILUX_EXPERIENCE_ID` (default kbd_esports_password_reset_otp),
+  `EMAILUX_API_URL` (tests only). Old `BREVO_*` vars are no longer read
+  by server.js and should be removed from Render (or left unset — they
+  are ignored). `ELASTICEMAIL_*` / `GMAIL_*` / `MAILJET_*` likewise.
+- STILL NEEDED BEFORE IT WORKS LIVE: deploy this commit on Render
+  (manual deploy, Auto-Deploy OFF), then send one real OTP to a test
+  account and confirm it arrives in the inbox, then prove
+  send -> verify -> reset -> login (old password fails) before telling
+  users it works. Until deployed, live `send_otp` still answers 502
+  `EMAIL_SEND_FAILED` (Elastic Email card-verification error).
+- TESTED 2026-12-09 (test_emailux.js, local server on port 3100,
+  stub EmailUX deliver API on 127.0.0.1:4007/v1/deliver, live RTDB,
+  test users ex_test_user / ex_fail_user): 43/43 checks passed —
+  register -> send_otp (stub received exactly one JSON deliver request,
+  correct channelData.toEmail/fromEmail/fromEmailName, experienceId
+  kbd_esports_password_reset_otp, channel 'email', 6-digit data.otp
+  matching the stored OTP, x-api-key header present, x-provider 'smtp',
+  no subject/body in the request, no OTP leak in the response, no API
+  key or OTP in the server log) -> verify_otp -> reset_password ->
+  login with new password OK / old password 401; API failure (400 and
+  500) -> 502 EMAIL_SEND_FAILED with `[emailux] send failed status=...`
+  logged, no OTP leak, OTP row dropped; no API key -> 502
+  EMAIL_NOT_CONFIGURED; unknown email still 404. All test rows wiped
+  afterwards — verified clean (live accounts, 10 banners, 6 rules,
+  settings untouched). No real EmailUX send was attempted in these
+  tests (no real API key is available locally).

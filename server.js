@@ -3,7 +3,7 @@
  * Storage: Firebase Realtime Database REST (as-anamul project), subtree
  * adwatch/cfg/kbd/. No secret is stored in code or in RTDB.
  * Env vars: KBD_API_KEY, KBD_API_KEY_2 (second app key), MASTER_ADMIN_USER, MASTER_ADMIN_PASS, PORT.
- * Email (password-reset OTP): ELASTICEMAIL_API_KEY, ELASTICEMAIL_FROM, ELASTICEMAIL_FROM_NAME, ELASTICEMAIL_API_URL.
+ * Email (password-reset OTP): EMAILUX_API_KEY, EMAILUX_FROM, EMAILUX_FROM_NAME, EMAILUX_EXPERIENCE_ID, EMAILUX_API_URL.
  *
  * HMAC (verified from smali LoginPage.D0 / y4/Q.h):
  *   signature = Base64(HMAC-SHA256(apiKey, endpointPath + timestampMillis + rawJsonBody))
@@ -56,83 +56,82 @@ var MASTER_USER = process.env.MASTER_ADMIN_USER || '';
 var MASTER_PASS = process.env.MASTER_ADMIN_PASS || '';
 var DEV_OTP = process.env.KBD_DEV_OTP === '1'; // include reset OTP in response (testing only)
 
-/* Email (password-reset OTP) — Elastic Email Send API v2 over HTTPS
- * (POST https://api.elasticemail.com/v2/email/send, zero new deps —
+/* Email (password-reset OTP) — EmailUX deliver API over HTTPS
+ * (POST https://render.emailux.com/v1/deliver, zero new deps —
  * built-in https only). Env:
- *   ELASTICEMAIL_API_KEY — API key with "Send email via HTTP" permission
- *     (elasticemail.com > Settings > API). Render env only; never commit
- *     it, never log it, never put it in an error message.
- *   ELASTICEMAIL_FROM — verified sender address; default the verified
+ *   EMAILUX_API_KEY — EmailUX API key (emailux.com > ESP Providers >
+ *     API keys on the SMTP sending account). Render env only; never
+ *     commit it, never log it, never put it in an error message.
+ *   EMAILUX_FROM — connected sender address; default the connected
  *     sender rifat1231234567809368@gmail.com.
- *   ELASTICEMAIL_FROM_NAME — default 'KBD Esports'.
- *   ELASTICEMAIL_API_URL — tests only; default
- *     https://api.elasticemail.com/v2/email/send.
- * Why Elastic Email: Gmail SMTP is DEAD on Render (2026-12-08) — the TCP
+ *   EMAILUX_FROM_NAME — default 'KBD Esports'.
+ *   EMAILUX_EXPERIENCE_ID — Email Studio template/experience ID;
+ *     default 'kbd_esports_password_reset_otp'.
+ *   EMAILUX_API_URL — tests only; default
+ *     https://render.emailux.com/v1/deliver.
+ * Why EmailUX: Gmail SMTP is DEAD on Render (2026-12-08) — the TCP
  * connect to smtp.gmail.com times out (ETIMEDOUT) on BOTH port 587
  * (STARTTLS) and port 465 (implicit TLS), in ~2s, even with a 30s
  * budget; Render egress blocks outbound SMTP. Mailjet was abandoned
- * 2026-12-08 (sending suspended, mj-0001); Brevo was abandoned earlier
- * (its verification email never arrived). Elastic Email's HTTPS API
- * (port 443) is not blocked, and the sender address is verified.
- * If ELASTICEMAIL_API_KEY is unset, send_otp answers 502
+ * 2026-12-08 (sending suspended, mj-0001). Elastic Email was set up
+ * 2026-12-08 but its account requires payment-card verification
+ * before it can send, and the user has no card. Brevo was tried twice
+ * 2026-12-08 and its verification email never arrived, so no Brevo
+ * account or API key ever existed. EmailUX (free, no card, no domain)
+ * sends via the connected Gmail SMTP account (smtp.gmail.com:465 SSL,
+ * App Password) from EmailUX's own servers, so Render egress is not
+ * involved; the backend only calls the HTTPS deliver API (port 443).
+ * IMPORTANT: the API key is bound to the SMTP sending account and is
+ * rejected for Gmail delivery, so the request MUST use header
+ * 'x-provider: smtp' — never 'gmail'.
+ * The subject/body live in the Email Studio template (experienceId
+ * kbd_esports_password_reset_otp, subject 'KBD Esports — পাসওয়ার্ড
+ * রিসেট কোড', body uses the {{ otp }} variable); the backend sends
+ * only the OTP as data.otp — it no longer builds subject/body.
+ * If EMAILUX_API_KEY is unset, send_otp answers 502
  * EMAIL_NOT_CONFIGURED instead of pretending the email was sent. */
 var https = require('https');
-var ELASTICEMAIL_API_KEY = process.env.ELASTICEMAIL_API_KEY || '';
-var ELASTICEMAIL_FROM = process.env.ELASTICEMAIL_FROM || 'rifat1231234567809368@gmail.com';
-var ELASTICEMAIL_FROM_NAME = process.env.ELASTICEMAIL_FROM_NAME || 'KBD Esports';
-var ELASTICEMAIL_API_URL = process.env.ELASTICEMAIL_API_URL || 'https://api.elasticemail.com/v2/email/send';
+var EMAILUX_API_KEY = process.env.EMAILUX_API_KEY || '';
+var EMAILUX_FROM = process.env.EMAILUX_FROM || 'rifat1231234567809368@gmail.com';
+var EMAILUX_FROM_NAME = process.env.EMAILUX_FROM_NAME || 'KBD Esports';
+var EMAILUX_EXPERIENCE_ID = process.env.EMAILUX_EXPERIENCE_ID || 'kbd_esports_password_reset_otp';
+var EMAILUX_API_URL = process.env.EMAILUX_API_URL || 'https://render.emailux.com/v1/deliver';
 
-/* Build the OTP message bodies (same Bengali subject and wording as the
- * Gmail SMTP version). */
-function buildOtpContent(otp) {
-  var subject = 'KBD Esports — পাসওয়ার্ড রিসেট কোড';
-  var text = 'আপনার KBD Esports পাসওয়ার্ড রিসেট কোড: ' + otp + '\n\n' +
-    'এই কোডটি ১০ মিনিটের জন্য বৈধ। কোডটি কাউকে দেবেন না।\n' +
-    'আপনি এই অনুরোধ না করে থাকলে এই ইমেইলটি উপেক্ষা করুন।';
-  var html = '<div style="font-family:sans-serif;max-width:480px;margin:0 auto">' +
-    '<h2>KBD Esports — পাসওয়ার্ড রিসেট</h2>' +
-    '<p>আপনার পাসওয়ার্ড রিসেট কোড:</p>' +
-    '<p style="font-size:32px;font-weight:bold;letter-spacing:6px">' + otp + '</p>' +
-    '<p>এই কোডটি <b>১০ মিনিটের</b> জন্য বৈধ। কোডটি কাউকে দেবেন না।</p>' +
-    '<p style="color:#666">আপনি এই অনুরোধ না করে থাকলে এই ইমেইলটি উপেক্ষা করুন।</p></div>';
-  return { subject: subject, text: text, html: html };
-}
-/* One Elastic Email send: POST /v2/email/send,
- * application/x-www-form-urlencoded. Resolves on HTTP 2xx with
- * {"success":true}; anything else rejects with EMAIL_SEND_FAILED and
- * logs one console.error '[elasticemail] send failed status=<http
- * status> reply=<API response text>' line so the real API error is
- * visible in Render logs. The API key and the OTP are never logged or
- * put in errors: the log line is built from the API's response text
- * only (truncated to 300 chars), never from the request body. */
-function elasticEmailSend(to, otp) {
+/* One EmailUX send: POST /v1/deliver, JSON body
+ * {experienceId, channel:'email', channelData:{toEmail, fromEmail,
+ * fromEmailName}, data:{otp}}, headers 'x-api-key: <key>' and
+ * 'x-provider: smtp'. The subject/body live in the Email Studio
+ * template, so no subject/body is built here. Resolves on HTTP 2xx
+ * (EmailUX answers 200 with {"ok":true,"message":"..."}); anything
+ * else rejects with EMAIL_SEND_FAILED and logs one console.error
+ * '[emailux] send failed status=<http status> reply=<API response
+ * text>' line so the real API error is visible in Render logs. The API
+ * key and the OTP are never logged or put in errors: the log line is
+ * built from the API's response text only (truncated to 300 chars),
+ * never from the request body. */
+function emailuxSend(to, otp) {
   return new Promise(function (resolve, reject) {
     var settled = false;
     function fail(status, reply) {
       if (settled) { return; }
       settled = true;
-      console.error('[elasticemail] send failed status=' + status +
+      console.error('[emailux] send failed status=' + status +
         ' reply=' + String(reply).replace(/[\r\n]+/g, ' | ').slice(0, 300));
-      var err = new Error('elasticemail send failed: HTTP ' + status);
+      var err = new Error('emailux send failed: HTTP ' + status);
       err.code = 'EMAIL_SEND_FAILED';
       reject(err);
     }
-    var c = buildOtpContent(otp);
-    var body = querystring.stringify({
-      apikey: ELASTICEMAIL_API_KEY,
-      from: ELASTICEMAIL_FROM,
-      fromName: ELASTICEMAIL_FROM_NAME,
-      to: to,
-      subject: c.subject,
-      bodyHtml: c.html,
-      bodyText: c.text,
-      isTransactional: 'true'
+    var body = JSON.stringify({
+      experienceId: EMAILUX_EXPERIENCE_ID,
+      channel: 'email',
+      channelData: { toEmail: to, fromEmail: EMAILUX_FROM, fromEmailName: EMAILUX_FROM_NAME },
+      data: { otp: String(otp) }
     });
     var u;
-    try { u = new URL(ELASTICEMAIL_API_URL); }
-    catch (e) { fail('-', 'bad ELASTICEMAIL_API_URL'); return; }
-    /* Production is always https://api.elasticemail.com; http: is only
-     * for the local test stub (ELASTICEMAIL_API_URL override). */
+    try { u = new URL(EMAILUX_API_URL); }
+    catch (e) { fail('-', 'bad EMAILUX_API_URL'); return; }
+    /* Production is always https://render.emailux.com; http: is only
+     * for the local test stub (EMAILUX_API_URL override). */
     var mod = u.protocol === 'http:' ? http : https;
     var req = mod.request({
       method: 'POST',
@@ -140,7 +139,10 @@ function elasticEmailSend(to, otp) {
       port: u.port ? parseInt(u.port, 10) : (u.protocol === 'http:' ? 80 : 443),
       path: u.pathname + (u.search || ''),
       headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'x-api-key': EMAILUX_API_KEY,
+        'x-provider': 'smtp',
         'Content-Length': Buffer.byteLength(body)
       }
     }, function (res) {
@@ -149,9 +151,7 @@ function elasticEmailSend(to, otp) {
       res.on('end', function () {
         if (settled) { return; }
         var reply = Buffer.concat(chunks).toString('utf8');
-        var okBody = false;
-        try { okBody = JSON.parse(reply).success === true; } catch (e) {}
-        if (res.statusCode >= 200 && res.statusCode < 300 && okBody) {
+        if (res.statusCode >= 200 && res.statusCode < 300) {
           settled = true;
           resolve();
           return;
@@ -160,7 +160,7 @@ function elasticEmailSend(to, otp) {
       });
     });
     req.setTimeout(30000, function () {
-      try { req.destroy(new Error('elasticemail request timeout')); } catch (e) {}
+      try { req.destroy(new Error('emailux request timeout')); } catch (e) {}
     });
     req.on('error', function (e) {
       fail('-', e && e.message ? e.message : 'request error');
@@ -170,12 +170,12 @@ function elasticEmailSend(to, otp) {
   });
 }
 function sendOtpEmail(to, otp) {
-  if (!ELASTICEMAIL_API_KEY) {
+  if (!EMAILUX_API_KEY) {
     var e0 = new Error('email provider not configured');
     e0.code = 'EMAIL_NOT_CONFIGURED';
     return Promise.reject(e0);
   }
-  return elasticEmailSend(to, otp);
+  return emailuxSend(to, otp);
 }
 
 var RTDB = 'https://as-anamul-default-rtdb.firebaseio.com/adwatch/cfg/kbd';
@@ -792,7 +792,7 @@ var userHandlers = {
   /* POST /password_reset_secure.php — HMAC signed when the app sends it.
    * Steps (body.action): send_otp {email} -> verify_otp {email, otp} ->
    * reset_password {email, otp, new_password}. send_otp emails the code
-   * via Elastic Email (see sendOtpEmail); if the email fails, it answers 502 and
+   * via EmailUX (see sendOtpEmail); if the email fails, it answers 502 and
    * never claims success. The OTP is returned in the response only when
    * KBD_DEV_OTP=1 (testing only). */
   'POST /password_reset_secure.php': function (req, res, body, raw) {
