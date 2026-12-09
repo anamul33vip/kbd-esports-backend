@@ -245,6 +245,11 @@ function clone(o) { return JSON.parse(JSON.stringify(o)); }
 function errJson(res, code, msg, extra) {
   var body = { success: false, error: msg };
   if (extra) { for (var k in extra) { body[k] = extra[k]; } }
+  /* The KBD app's ForgetPassword handlers read "ok" (boolean) and "msg"
+   * (string); without them the app shows "Unknown error occurred" even
+   * when the call succeeded. Mirror the canonical message into msg. */
+  if (body.ok === undefined) { body.ok = false; }
+  if (body.msg === undefined) { body.msg = msg; }
   sendJson(res, code, body);
 }
 function sendJson(res, code, obj) {
@@ -253,7 +258,15 @@ function sendJson(res, code, obj) {
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(s);
 }
-function ok(res, obj) { obj.success = true; sendJson(res, 200, obj); }
+function ok(res, obj) {
+  obj.success = true;
+  /* The KBD app's ForgetPassword handlers read "ok" (boolean) and "msg"
+   * (string); without them the app shows "Unknown error occurred" even
+   * when the call succeeded. Mirror the canonical message into msg. */
+  if (obj.ok === undefined) { obj.ok = true; }
+  if (obj.msg === undefined) { obj.msg = obj.message || ''; }
+  sendJson(res, 200, obj);
+}
 
 /* passwords: scrypt + per-user salt, stored as "saltHex:hashHex" */
 function hashPassword(pw) {
