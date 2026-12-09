@@ -2761,6 +2761,14 @@ var adminHandlers = {
     return requireAdmin(req, res, 'matches').then(function (a) {
       if (!a) { return; }
       return dbList('/matches').then(function (list) {
+        /* v2.2.5: deleted matches are hidden from the Admin list too —
+         * the User list (getMatchesList) already excluded them, but the
+         * Admin list returned everything, so a deleted match kept showing
+         * with a "মোছা" badge and the user thought delete did not work
+         * (proven live 2026-12-09 14:28). Delete is soft (status stays
+         * 'deleted' in the DB for refund/audit history); the list just
+         * no longer shows those rows. */
+        list = list.filter(function (m) { return m.status !== 'deleted'; });
         list.sort(function (x, y) { return String(x.timeanddate || '').localeCompare(String(y.timeanddate || '')); });
         ok(res, { matches: list.map(function (m) { return matchPublic(m, true); }), total: list.length });
       });
