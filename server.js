@@ -703,7 +703,27 @@ function getMatchesList(query) {
   return dbList('/matches').then(function (all) {
     var list = all.filter(function (m) { return m.status !== 'deleted'; });
     if (query.gametype) {
-      list = list.filter(function (m) { return String(m.gametype) === String(query.gametype); });
+      /* v2.1: the gametype filter must accept ALL THREE forms the callers
+       * use, or matches vanish from the User app list while the home
+       * count still shows them (proven live 2026-12-09: "Duo tournament
+       * 1", stored gametype "Free Fire", counted as freefire:1 but
+       * ?gametype=0 returned empty):
+       *   (1) integer thumbnail code 0-6 (User app Play tab sends these;
+       *       gametypeCode() derives the code from matchtype);
+       *   (2) normalized category name (freefire/freefirecs/pubg/pubgtdm/
+       *       efootball/tournament) — same normalization as the count
+       *       endpoint (lowercase, spaces removed);
+       *   (3) exact stored-string match ("Free Fire") — backward compat
+       *       for callers that already send the stored value. */
+      var q = String(query.gametype);
+      var qNorm = q.toLowerCase().replace(/\s+/g, '');
+      var qIsInt = /^\d+$/.test(q);
+      var qInt = qIsInt ? parseInt(q, 10) : -1;
+      list = list.filter(function (m) {
+        if (String(m.gametype) === q) { return true; }
+        if (qIsInt && gametypeCode(m) === qInt) { return true; }
+        return String(m.gametype || '').toLowerCase().replace(/\s+/g, '') === qNorm;
+      });
     }
     if (query.status) {
       list = list.filter(function (m) { return String(m.status) === String(query.status); });
@@ -2417,7 +2437,10 @@ var adminHandlers = {
         if (!m) { return errJson(res, 404, 'Match not found'); }
         var fields = ['matchtitle', 'title', 'gametype', 'matchtype', 'entryfee',
           'winprize', 'totalwinprize', 'perkill', 'timeanddate', 'date', 'time',
-          'map', 'entrytype', 'limit_players', 'slots', 'status', 'prizes', 'matchjoin'];
+          'map', 'entrytype', 'limit_players', 'slots', 'status', 'prizes', 'matchjoin',
+          /* v2.1: match image URL + room credentials editable from the
+           * Admin match form (previously only via the Room screen). */
+          'image', 'room_id', 'room_password'];
         var patch = {};
         fields.forEach(function (f) {
           if (body[f] !== undefined) { patch[f] = body[f]; }
@@ -2849,20 +2872,16 @@ var adminHandlers = {
 
   /* ---------- IMAGE HOSTING (v1.2) ---------- */
   /* POST /admin/images.php {slot, base64, content_type}
-   * slot: one of the 6 working payment slots, or "banner" (home banner).
-   * The filename is generated server-side so it always passes the app's
-   * filter (<slot>_<6-digit-seq>_<6-hex>.webp). Only real WebP <= 500KB
-   * is accepted (RIFF/WEBP magic bytes). Rate limit: 20 uploads/day/admin.
-   * A payment-slot upload ALSO writes the served URL into settings
-   * (payment_images for banner slots, payment_instructions for guide
-   * slots — guides hold image URLs, not text, in the app's reading). */
+   * slot: one of the 6 working payment slots, or "banner" (home banner),
+   * or "match" (v2.1: match card image — no settings wiring, same as
+   * "banner"; the URL is stored on the match record's image field). */
   'POST /admin/images.php': function (req, res, body) {
     return requireAdmin(req, res, 'settings').then(function (a) {
       if (!a) { return; }
       var slot = String(body.slot || '').trim();
-      if (PAYMENT_IMAGE_SLOTS.indexOf(slot) < 0 && slot !== 'banner') {
+      if (PAYMENT_IMAGE_SLOTS.indexOf(slot) < 0 && slot !== 'banner' && slot !== 'match') {
         return errJson(res, 400, 'Invalid slot. Must be one of: ' +
-          PAYMENT_IMAGE_SLOTS.join(', ') + ' or "banner"');
+          PAYMENT_IMAGE_SLOTS.join(', ') + ', "banner" or "match"');
       }
       var b64 = String(body.base64 || '');
       if (!b64) { return errJson(res, 400, 'base64 image data is required'); }
@@ -3208,7 +3227,13 @@ function createMatch(body, admin) {
     slots: int(body.slots, body.limit_players || 0),
     joined: 0, status: String(body.status || 'upcoming'),
     prizes: body.prizes || [], matchjoin: String(body.matchjoin || ''),
-    room_id: '', room_password: '', results_submitted: false,
+    /* v2.1: match image (gallery upload URL) + room credentials can be
+     * set at create time from the Admin match form (previously room was
+     * '' here and only settable from the separate Room screen). */
+    image: String(body.image || ''),
+    room_id: String(body.room_id || body.roomid || ''),
+    room_password: String(body.room_password || body.roompassword || ''),
+    results_submitted: false,
     created_at: iso(), updated_at: iso() };
   return dbPut('/matches/' + id, m).then(function () {
     audit('admin.match_create', admin.id, 'match ' + matchno + ' ' + title);
