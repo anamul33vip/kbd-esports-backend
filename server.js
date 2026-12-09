@@ -1238,8 +1238,20 @@ var userHandlers = {
         }
         return dbList('/participations').then(function (parts) {
           var dup = parts.some(function (p) { return p.user_id === u.id && p.match_id === m.id; });
-          if (dup) { return errJson(res, 400, 'ALREADY_JOINED',
-            { error_code: 'ALREADY_JOINED', message: 'You have already joined this match' }); }
+          if (dup) {
+            /* Idempotent join (2026-12-09): the app's Volley client uses the
+             * DEFAULT retry (2500 ms, 1 retry) and the user double-taps
+             * Confirm — with Render cold start + slow networks the first
+             * response routinely arrives late, so the retry/2nd tap lands
+             * AFTER the first request already joined + charged. Returning
+             * 400 ALREADY_JOINED made the app show "Already Joined!" instead
+             * of the success screen (proven live 12:59, match 933269: fee
+             * charged once, participation once, yet the toast was the error).
+             * A repeat join now returns the SAME 200 success shape, so the
+             * app opens ConfirmedBookingDisplay. No 2nd charge, no 2nd row. */
+            return ok(res, { message: 'Successfully Joined', matchno: m.matchno,
+              match: matchPublic(m), already_joined: true });
+          }
           if (fee > 0 && num((u.wallet || {}).balance, 0) < fee) {
             return errJson(res, 400, 'INSUFFICIENT_BALANCE',
               { error_code: 'INSUFFICIENT_BALANCE', message: 'Insufficient wallet balance to join this match' });
@@ -2679,7 +2691,38 @@ var adminHandlers = {
           if (!m) { return errJson(res, 404, 'Match not found'); }
           return dbPatch('/matches/' + m.id, { status: 'deleted' }).then(function () {
             audit('admin.match_delete', a.id, 'match ' + m.matchno + ' deleted');
-            ok(res, { message: 'Match deleted' });
+            /* Refund-on-delete (2026-12-09): every joined player gets the
+             * entry fee back automatically. Idempotent via p.refunded — a
+             * 2nd delete call never pays twice. One bad row must not fail
+             * the delete, so each refund is individually caught. */
+            return dbList('/participations').then(function (parts) {
+              var mine = parts.filter(function (p) { return p.match_id === m.id && !p.refunded; });
+              var chain = Promise.resolve(0);
+              mine.forEach(function (p) {
+                chain = chain.then(function (n) {
+                  var fee = num(p.entry_fee, num(m.entryfee, 0));
+                  var mark = function () {
+                    return dbPatch('/participations/' + p.id,
+                      { refunded: true, refunded_at: iso() }).then(function () { return n; });
+                  };
+                  if (fee <= 0) { return mark(); }
+                  return applyWallet(p.user_id, function (w) {
+                    w.balance += fee;
+                    return { type: 'match_refund', amount: fee,
+                      note: 'Refund for deleted match ' + m.matchno };
+                  }, { type: 'match_refund', reference: m.matchno }).then(function () {
+                    audit('match.refund', p.user_id,
+                      'refund ' + fee + ' for deleted match ' + m.matchno);
+                    return dbPatch('/participations/' + p.id,
+                      { refunded: true, refunded_at: iso() }).then(function () { return n + 1; });
+                  }).catch(function () { return n; });
+                });
+              });
+              return chain.then(function (n) {
+                ok(res, { message: 'Match deleted' +
+                  (n > 0 ? ' — ' + n + ' player(s) refunded' : ''), refunded: n });
+              });
+            });
           });
         });
       }
