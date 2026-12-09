@@ -242,6 +242,30 @@ function isObj(v) { return v && typeof v === 'object' && !Array.isArray(v); }
 function num(v, d) { var n = parseFloat(v); return isNaN(n) ? (d || 0) : n; }
 function int(v, d) { var n = parseInt(v, 10); return isNaN(n) ? (d || 0) : n; }
 function clone(o) { return JSON.parse(JSON.stringify(o)); }
+/* UTC date helpers (v2.0 reports + dashboard daily chart): created_at ISO
+ * prefixes are YYYY-MM-DD, so a string comparison on the date prefix is a
+ * correct UTC-day range test. periodRange: daily = today; weekly = last 7
+ * days incl today; monthly = last 30 days incl today. */
+function dateStr(d) { return d.toISOString().slice(0, 10); }
+function periodRange(period) {
+  var now = new Date();
+  var to = dateStr(now);
+  var days = period === 'daily' ? 0 : (period === 'weekly' ? 6 : 29);
+  var fromD = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - days));
+  return { from: dateStr(fromD), to: to };
+}
+function inDateRange(createdAt, from, to) {
+  var d = String(createdAt || '').slice(0, 10);
+  return d >= from && d <= to;
+}
+function lastNDays(n) {
+  var now = new Date();
+  var out = [];
+  for (var i = n - 1; i >= 0; i--) {
+    out.push(dateStr(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - i))));
+  }
+  return out;
+}
 function errJson(res, code, msg, extra) {
   var body = { success: false, error: msg };
   if (extra) { for (var k in extra) { body[k] = extra[k]; } }
@@ -397,6 +421,7 @@ function publicUser(u) {
     phone: u.phone || '', mobile_number: u.phone || '',
     referral_code: u.referral_code || '', referer_id: u.referer_id || 0,
     status: u.status || 'active', banned: u.status === 'banned',
+    ban_reason: u.ban_reason || '', banned_at: u.banned_at || '',
     created_at: u.created_at || '', last_login_time: u.last_login_time || ''
   };
 }
@@ -539,6 +564,7 @@ function applyWallet(userId, mutator, meta) {
 /* ---------------- settings / seed ---------------- */
 var DEFAULT_SETTINGS = {
   maintenance: false,
+  maintenance_message: '',
   support_number: '',
   whatsapp_link: '',
   payment: { bkash: '', bkash_merchant: '', nagad: '', rocket: '' },
@@ -568,7 +594,7 @@ var DEFAULT_SETTINGS = {
   rules: [ { rule_text: 'Respect all players and play fair. Cheating or abusing the system leads to a ban.', rule_category: 'freefire' } ],
   developers: [ { name: 'KBD Esports', role: 'Development Team', info: '', link: '' } ],
   referral: { refermessage: 'Join KBD Esports, an eSports Platform. Join Daily Matches & Get Rewards.',
-    bonus: 0 }
+    bonus: 0, enabled: true }
 };
 function getSettings() {
   return dbGet('/settings').then(function (s) { return s || clone(DEFAULT_SETTINGS); });
@@ -1666,7 +1692,8 @@ var userHandlers = {
       return getSettings().then(function (s) {
         var r = s.referral || {};
         ok(res, { refermessage: r.refermessage || '', referral_code: u.referral_code || '',
-          referral_bonus: num(r.bonus, 0), referer_id: u.referer_id || 0,
+          referral_bonus: num(r.bonus, 0), referrals_enabled: r.enabled !== false,
+          referer_id: u.referer_id || 0,
           refer_link: 'https://khelobangladesh.live?ref=' + (u.referral_code || '') });
       });
     });
@@ -2014,6 +2041,20 @@ var adminHandlers = {
           return t;
         };
         logs.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
+        /* v2.0: backward-compatible daily chart — last 7 UTC days incl
+         * today; deposits/withdrawals are APPROVED sums (+ approved counts),
+         * new_users counts users created that day. */
+        var daily7 = lastNDays(7).map(function (d) {
+          var depDay = deps.filter(function (x) {
+            return x.status === 'approved' && String(x.created_at || '').slice(0, 10) === d; });
+          var wdDay = wds.filter(function (x) {
+            return x.status === 'approved' && String(x.created_at || '').slice(0, 10) === d; });
+          var newDay = users.filter(function (u) {
+            return String(u.created_at || '').slice(0, 10) === d; });
+          return { date: d, deposits: sum(depDay), deposits_count: depDay.length,
+            withdrawals: sum(wdDay), withdrawals_count: wdDay.length,
+            new_users: newDay.length };
+        });
         ok(res, { totals: {
           users: users.length,
           active_users: users.filter(function (u) { return u.status === 'active'; }).length,
@@ -2025,6 +2066,7 @@ var adminHandlers = {
           withdrawals_pending_sum: sum(wds, 'pending'), withdrawals_approved_sum: sum(wds, 'approved'),
           wallet_total_balance: walletTotal, wallet_total_held: heldTotal,
           transactions: txs.length },
+          daily7: daily7,
           recent_activity: logs.slice(0, 20) });
       });
     });
@@ -2101,12 +2143,22 @@ var adminHandlers = {
       return findUserById(id).then(function (u) {
         if (!u) { return errJson(res, 404, 'User not found'); }
         var action = String(body.action || body.status || '');
-        if (action === 'ban' || action === 'banned') { u.status = 'banned'; }
-        else if (action === 'unban' || action === 'activate' || action === 'active') { u.status = 'active'; }
+        var reason = String(body.reason || '').trim();
+        if (action === 'ban' || action === 'banned') {
+          u.status = 'banned';
+          u.ban_reason = reason;
+          u.banned_at = iso();
+          u.banned_by = a.username;
+        }
+        else if (action === 'unban' || action === 'activate' || action === 'active') {
+          u.status = 'active';
+          u.ban_reason = ''; u.banned_at = ''; u.banned_by = '';
+        }
         else if (action === 'suspend' || action === 'suspended') { u.status = 'suspended'; }
         else { return errJson(res, 400, 'Unknown action (ban|unban|suspend|activate)'); }
         return saveUser(u).then(function () {
-          audit('admin.user_' + action, a.id, 'user ' + u.username + ' -> ' + u.status);
+          audit('admin.user_' + action, a.id, 'user ' + u.username + ' -> ' + u.status +
+            (reason ? ' reason=' + reason : ''));
           ok(res, { user: publicUser(u), message: 'User ' + u.status });
         });
       });
@@ -2779,7 +2831,7 @@ var adminHandlers = {
     return requireAdmin(req, res, 'settings').then(function (a) {
       if (!a) { return; }
       var patch = {};
-      ['maintenance', 'support_number', 'whatsapp_link', 'payment', 'addmoney',
+      ['maintenance', 'maintenance_message', 'support_number', 'whatsapp_link', 'payment', 'addmoney',
        'withdraw', 'app_update', 'payment_images', 'payment_instructions',
        'rules', 'developers', 'referral', 'deposit_bonus', 'leaderboard'].forEach(function (f) {
         if (body[f] !== undefined) { patch[f] = body[f]; }
@@ -2925,6 +2977,132 @@ var adminHandlers = {
         list.sort(function (x, y) { return String(y.created_at || '').localeCompare(String(x.created_at || '')); });
         var limit = Math.max(1, Math.min(200, int(query.limit, 50)));
         ok(res, { logs: list.slice(0, limit), total: list.length });
+      });
+    });
+  },
+
+  /* GET /admin/reports.php?period=daily|weekly|monthly (v2.0) — perm 'logs'.
+   * Period windows are UTC dates from the created_at ISO prefix
+   * (YYYY-MM-DD): daily = today; weekly = last 7 days incl today;
+   * monthly = last 30 days incl today. net = approved deposits sum minus
+   * approved withdrawals sum. daily[] rows are per UTC day in the window
+   * with APPROVED deposits/withdrawals sums and new users that day. */
+  'GET /admin/reports.php': function (req, res, body, raw, query) {
+    return requireAdmin(req, res, 'logs').then(function (a) {
+      if (!a) { return; }
+      var period = String((query && query.period) || 'daily');
+      if (period !== 'daily' && period !== 'weekly' && period !== 'monthly') {
+        return errJson(res, 400, 'Invalid period (daily|weekly|monthly)');
+      }
+      var range = periodRange(period);
+      return Promise.all([dbList('/deposits'), dbList('/withdrawals'),
+        dbList('/users'), dbList('/matches')]).then(function (r) {
+        var deps = r[0], wds = r[1], users = r[2], matches = r[3];
+        var agg = function (list) {
+          var o = { count: 0, approved_count: 0, approved_sum: 0,
+            pending_count: 0, pending_sum: 0, rejected_count: 0 };
+          list.forEach(function (x) {
+            if (!inDateRange(x.created_at, range.from, range.to)) { return; }
+            o.count++;
+            if (x.status === 'approved') { o.approved_count++; o.approved_sum += num(x.amount, 0); }
+            else if (x.status === 'pending') { o.pending_count++; o.pending_sum += num(x.amount, 0); }
+            else if (x.status === 'rejected') { o.rejected_count++; }
+          });
+          return o;
+        };
+        var depAgg = agg(deps), wdAgg = agg(wds);
+        var newUsers = users.filter(function (u) {
+          return inDateRange(u.created_at, range.from, range.to); }).length;
+        var inRange = matches.filter(function (m) {
+          return inDateRange(m.created_at, range.from, range.to); });
+        var played = inRange.filter(function (m) { return m.status === 'completed'; }).length;
+        var days = [];
+        var cur = new Date(range.from + 'T00:00:00Z');
+        var end = new Date(range.to + 'T00:00:00Z');
+        while (cur <= end) {
+          var d = dateStr(cur);
+          var ds = 0, ws = 0;
+          deps.forEach(function (x) {
+            if (x.status === 'approved' && String(x.created_at || '').slice(0, 10) === d) {
+              ds += num(x.amount, 0); } });
+          wds.forEach(function (x) {
+            if (x.status === 'approved' && String(x.created_at || '').slice(0, 10) === d) {
+              ws += num(x.amount, 0); } });
+          var nu = users.filter(function (u) {
+            return String(u.created_at || '').slice(0, 10) === d; }).length;
+          days.push({ date: d, deposits_sum: ds, withdrawals_sum: ws, new_users: nu });
+          cur = new Date(cur.getTime() + 24 * 3600 * 1000);
+        }
+        ok(res, { period: period, from: range.from, to: range.to,
+          deposits: depAgg, withdrawals: wdAgg,
+          net: depAgg.approved_sum - wdAgg.approved_sum,
+          new_users: newUsers, matches_played: played,
+          matches_created: inRange.length, daily: days });
+      });
+    });
+  },
+
+  /* GET /admin/backup.php (v2.0) — perm 'settings'. Export of the
+   * admin-editable config only: settings + banners + notices. NEVER
+   * includes users, admins, sessions, transactions, logs, or any
+   * passwords/tokens/keys. */
+  'GET /admin/backup.php': function (req, res) {
+    return requireAdmin(req, res, 'settings').then(function (a) {
+      if (!a) { return; }
+      return Promise.all([getSettings(), dbList('/banners'), dbList('/notices')]).then(function (r) {
+        ok(res, { backup: { version: 2, exported_at: iso(), settings: r[0],
+          banners: r[1], notices: r[2] } });
+      });
+    });
+  },
+  /* POST /admin/backup.php (v2.0) — perm 'settings'. MERGE import, never
+   * destructive: settings are field-patched (top-level keys only),
+   * banners/notices are upserted by id; rows not in the file are left
+   * alone and nothing is deleted. */
+  'POST /admin/backup.php': function (req, res, body) {
+    return requireAdmin(req, res, 'settings').then(function (a) {
+      if (!a) { return; }
+      var backup = body.backup;
+      if (!isObj(backup)) { return errJson(res, 400, 'backup object is required'); }
+      if (backup.settings !== undefined && !isObj(backup.settings)) {
+        return errJson(res, 400, 'backup.settings must be an object');
+      }
+      var checkArr = function (v) {
+        if (v === undefined) { return true; }
+        if (!Array.isArray(v)) { return false; }
+        for (var i = 0; i < v.length; i++) { if (!isObj(v[i])) { return false; } }
+        return true;
+      };
+      if (!checkArr(backup.banners)) {
+        return errJson(res, 400, 'backup.banners must be an array of objects');
+      }
+      if (!checkArr(backup.notices)) {
+        return errJson(res, 400, 'backup.notices must be an array of objects');
+      }
+      var imported = { settings: false, banners: 0, notices: 0 };
+      var jobs = [];
+      if (backup.settings !== undefined) {
+        imported.settings = true;
+        jobs.push(dbPatch('/settings', backup.settings));
+      }
+      var upsertAll = function (coll, items, key) {
+        var ps = [];
+        (items || []).forEach(function (item) {
+          var id = String(item.id || '');
+          if (!id) { return; }
+          var rec = clone(item); delete rec._key;
+          ps.push(dbPut('/' + coll + '/' + safeKey(id), rec).then(function () {
+            imported[key]++;
+          }));
+        });
+        return Promise.all(ps);
+      };
+      jobs.push(upsertAll('banners', backup.banners, 'banners'));
+      jobs.push(upsertAll('notices', backup.notices, 'notices'));
+      return Promise.all(jobs).then(function () {
+        audit('admin.backup_import', a.id, 'backup import settings=' + imported.settings +
+          ' banners=' + imported.banners + ' notices=' + imported.notices);
+        ok(res, { message: 'Backup imported', imported: imported });
       });
     });
   },
@@ -3178,7 +3356,8 @@ var server = http.createServer(function (req, res) {
     if (maintExempt) { return run(); }
     getSettings().then(function (s) {
       if (s && s.maintenance) {
-        return errJson(res, 503, 'App is under maintenance. Please try again later.',
+        return errJson(res, 503,
+          (s.maintenance_message || 'App is under maintenance. Please try again later.'),
           { error_code: 'MAINTENANCE' });
       }
       run();
