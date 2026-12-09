@@ -197,7 +197,7 @@ var APP_CODE = 18;
 var PUBLIC_BASE = process.env.KBD_PUBLIC_BASE || 'https://kbd-esports-backend.onrender.com';
 var IMAGE_MAX_BYTES = 500 * 1024; /* 500KB max upload */
 var IMAGE_DAILY_LIMIT = 20; /* max uploads per admin per day */
-var PAYMENT_BANNER_SLOTS = ['bkash_send_money_banner', 'bkash_payment_banner'];
+var PAYMENT_BANNER_SLOTS = ['bkash_send_money_banner', 'bkash_payment_banner', 'nagad_banner', 'rocket_banner'];
 var PAYMENT_GUIDE_SLOTS = ['bkash_send_money_guide', 'bkash_payment_guide', 'nagad_guide', 'rocket_guide'];
 var PAYMENT_IMAGE_SLOTS = PAYMENT_BANNER_SLOTS.concat(PAYMENT_GUIDE_SLOTS);
 var IMAGE_FILE_RE = /^[a-z_]+_\d+_[0-9a-f]{6}\.webp$/;
@@ -489,7 +489,7 @@ function authUser(req) {
     if (!s || s.type !== 'access' || !s.user_id) { return null; }
     if (s.expires_at && s.expires_at < nowMs()) { return null; }
     return findUserById(s.user_id).then(function (u) {
-      if (!u || u.status === 'banned' || u.status === 'suspended') { return null; }
+      if (!u || u.status === 'banned' || u.status === 'suspended' || u.status === 'deleted') { return null; }
       u._app = s.app || ''; /* transient: which app this session belongs to */
       return u;
     });
@@ -521,7 +521,7 @@ function authUserFlexible(req, body) {
       if (!s || s.type !== 'access' || !s.user_id) { return null; }
       if (s.expires_at && s.expires_at < nowMs()) { return null; }
       return findUserById(s.user_id).then(function (u) {
-        if (!u || u.status === 'banned' || u.status === 'suspended') { return null; }
+        if (!u || u.status === 'banned' || u.status === 'suspended' || u.status === 'deleted') { return null; }
         u._app = s.app || '';
         return u;
       });
@@ -715,7 +715,7 @@ function normTimeAndDate(s) {
   }
   return str;
 }
-function matchPublic(m, forAdmin) {
+function matchPublic(m, forAdmin, joinedByMe) {
   /* Q0 (the User app's match model, used by BOTH the match list and the
    * results list) REQUIRES these fields with these exact types — its
    * getInt/getString calls THROW if a field is missing or wrong-typed,
@@ -727,7 +727,15 @@ function matchPublic(m, forAdmin) {
    *   version:string, whatsapplink:string, winprize:int, matchno:int.
    * The Admin APK reads id/gametype as STRINGS (optString) for its
    * edit/delete URLs and display, so forAdmin=true keeps those two as
-   * strings. Everything else is type-tolerant (optInt/optString). */
+   * strings. Everything else is type-tolerant (optInt/optString).
+   * v2.2.3: "status" is the PER-USER join status the app reads into
+   * Q0.x (optString("status", "Join in a match")) — the Room Details
+   * button (w4/m.R) opens ONLY when Q0.x == "Already joined", and the
+   * Join button shows "Joined" (disabled) on the same value. So when
+   * the requesting user joined this match, status is "Already joined"
+   * even though the match lifecycle (st) is still upcoming/live.
+   * isLive/registration keep deriving from st, never from the
+   * join status, or a joined match would read as "Registration Closed". */
   var matchnoInt = parseInt(String(m.matchno || ''), 10);
   if (isNaN(matchnoInt)) { matchnoInt = numId(m.id || m.matchno || ''); }
   var st = String(m.status || 'upcoming');
@@ -750,7 +758,7 @@ function matchPublic(m, forAdmin) {
     date: m.date || '', time: normTime12(m.time || '') || (m.time || ''),
     map: m.map || '', entrytype: m.entrytype || '',
     limit_players: int(m.limit_players, m.slots || 0), slots: int(m.slots, m.limit_players || 0),
-    joined: int(m.joined, 0), status: st,
+    joined: int(m.joined, 0), status: joinedByMe ? 'Already joined' : st,
     isLive: st === 'live' ? 1 : 0,
     isResult: m.results_submitted ? 1 : 0,
     isTournament: 0,
@@ -797,6 +805,29 @@ function getMatchesList(query) {
   });
 }
 
+/* v2.2.3: optional per-user auth for the match list. The Room Details
+ * button (w4/m.R) opens ONLY when Q0.x == "Already joined", and Q0.x is
+ * parsed from the match JSON "status" field — so the list must return
+ * "Already joined" for matches THIS user joined. Reads the Bearer
+ * token when the app sends one; never fails the request: no/invalid/
+ * expired token, or any DB error, resolves null (plain lifecycle
+ * status, exactly like before). */
+function joinedMatchIdsFor(req) {
+  var h = (req && req.headers && req.headers['authorization']) || '';
+  var m = /^Bearer\s+(.+)$/.exec(h);
+  var tok = m ? m[1] : null;
+  if (!tok) { return Promise.resolve(null); }
+  return dbGet('/sessions/' + safeKey(tok)).then(function (s) {
+    if (!s || s.type !== 'access' || !s.user_id) { return null; }
+    if (s.expires_at && s.expires_at < nowMs()) { return null; }
+    return dbList('/participations').then(function (all) {
+      var ids = {};
+      (all || []).forEach(function (p) { if (p.user_id === s.user_id) { ids[p.match_id] = true; } });
+      return ids;
+    });
+  }).catch(function () { return null; });
+}
+
 var userHandlers = {
   /* POST /auth_login.php — HMAC signed. Body: username, password, device_id, user_agent */
   'POST /auth_login.php': function (req, res, body, raw) {
@@ -811,6 +842,7 @@ var userHandlers = {
       }
       if (u.status === 'banned') { return errJson(res, 403, 'Your account has been banned.'); }
       if (u.status === 'suspended') { return errJson(res, 403, 'Your account is suspended.'); }
+      if (u.status === 'deleted') { return errJson(res, 403, 'Your account has been deleted.'); }
       u.last_login_time = iso();
       return saveUser(u).then(function () {
         return issueTokens(u, body.device_id, v.app).then(function (t) {
@@ -839,6 +871,7 @@ var userHandlers = {
       return findUserById(s.user_id).then(function (u) {
         if (!u) { return errJson(res, 401, 'Failed to refresh session. Please login again.'); }
         if (u.status === 'banned') { return errJson(res, 403, 'Your account has been banned.'); }
+        if (u.status === 'deleted') { return errJson(res, 403, 'Your account has been deleted.'); }
         return dbDelete('/sessions/' + safeKey(rt)).then(function () {
           return issueTokens(u, body.device_id || s.device_id, v.app).then(function (t) {
             ok(res, { access_token: t.access_token, refresh_token: t.refresh_token,
@@ -1122,26 +1155,32 @@ var userHandlers = {
   'GET /get_matches.php': function (req, res, body, raw, query) {
     var page = Math.max(1, int(query.page, 1));
     var limit = Math.max(1, Math.min(100, int(query.limit, 20)));
-    return getMatchesList(query).then(function (list) {
-      var slice = list.slice((page - 1) * limit, page * limit);
-      ok(res, { matches: slice.map(function (m) { return matchPublic(m); }), total: list.length,
-        page: page, limit: limit });
+    return joinedMatchIdsFor(req).then(function (joined) {
+      return getMatchesList(query).then(function (list) {
+        var slice = list.slice((page - 1) * limit, page * limit);
+        ok(res, { matches: slice.map(function (m) { return matchPublic(m, false, !!(joined && joined[m.id])); }), total: list.length,
+          page: page, limit: limit });
+      });
     });
   },
   'POST /get_matches.php': function (req, res, body) {
     var page = Math.max(1, int(body.page, 1));
     var limit = Math.max(1, Math.min(100, int(body.limit, 20)));
-    return getMatchesList(body).then(function (list) {
-      var slice = list.slice((page - 1) * limit, page * limit);
-      ok(res, { matches: slice.map(function (m) { return matchPublic(m); }), total: list.length,
-        page: page, limit: limit });
+    return joinedMatchIdsFor(req).then(function (joined) {
+      return getMatchesList(body).then(function (list) {
+        var slice = list.slice((page - 1) * limit, page * limit);
+        ok(res, { matches: slice.map(function (m) { return matchPublic(m, false, !!(joined && joined[m.id])); }), total: list.length,
+          page: page, limit: limit });
+      });
     });
   },
 
   /* GET /get_live_matches.php */
   'GET /get_live_matches.php': function (req, res) {
-    return getMatchesList({ status: 'live' }).then(function (list) {
-      ok(res, { matches: list.map(function (m) { return matchPublic(m); }), total: list.length });
+    return joinedMatchIdsFor(req).then(function (joined) {
+      return getMatchesList({ status: 'live' }).then(function (list) {
+        ok(res, { matches: list.map(function (m) { return matchPublic(m, false, !!(joined && joined[m.id])); }), total: list.length });
+      });
     });
   },
 
@@ -1166,7 +1205,7 @@ var userHandlers = {
             });
             var out = ms.filter(function (m) { return ids[m.id]; }).map(function (m) {
               var p = ids[m.id];
-              var mp = matchPublic(m);
+              var mp = matchPublic(m, false, true);
               mp.joined_at = p.created_at; mp.player_names = p.player_names || [];
               /* My Matches model (y4/w.a) REQUIRES join_time (string),
                * amount_paid (int) and wonamount (int) via THROWING getters —
@@ -1195,8 +1234,10 @@ var userHandlers = {
         if (String(x.matchno) === matchno || x.id === matchno) { m = x; }
       });
       if (!m) { return errJson(res, 404, 'Match not found'); }
-      var mp = matchPublic(m);
-      ok(res, { match: mp, data: mp });
+      return joinedMatchIdsFor(req).then(function (joined) {
+        var mp = matchPublic(m, false, !!(joined && joined[m.id]));
+        ok(res, { match: mp, data: mp });
+      });
     });
   },
 
@@ -2225,6 +2266,8 @@ function fcmPushForNotification(n) {
     return Promise.resolve({ skipped: true, reason: 'FCM not configured' });
   }
   var title = String(n.title || ''), body = String(n.body || '');
+  /* v2.2.3: a short notification pushes the headline only — no body. */
+  if (String(n.style || '') === 'short') { body = ''; }
   var category = String(n.category || 'announcements');
   if (String(n.user_id || 'all') === 'all') {
     return fcmSendMessage(sa, projectId, fcmBuildMessage({ topic: FCM_TOPIC }, title, body, category))
@@ -2452,7 +2495,52 @@ var adminHandlers = {
           u.ban_reason = ''; u.banned_at = ''; u.banned_by = '';
         }
         else if (action === 'suspend' || action === 'suspended') { u.status = 'suspended'; }
-        else { return errJson(res, 400, 'Unknown action (ban|unban|suspend|activate)'); }
+        else if (action === 'delete' || action === 'deleted') {
+          /* v2.2.3: deleting an account refunds the full withdrawable
+           * balance FIRST (recorded as a refund transaction + audit, and
+           * the wallet is zeroed), then soft-deletes: status='deleted'
+           * and every session killed. The row is kept so the refund +
+           * history stay visible; login treats deleted like banned.
+           * The admin sends the actual money to the user's number by
+           * hand — the response reports `refunded` so the Admin can
+           * show exactly how much to send. */
+          var refundAmt = Math.max(0, num((u.wallet || {}).balance, 0) - num((u.wallet || {}).held, 0));
+          var doRefund = refundAmt > 0
+            ? applyWallet(u.id, function (w) {
+                w.balance -= refundAmt;
+                return { type: 'refund', amount: -refundAmt,
+                  note: 'Balance refunded on account delete by ' + a.username + (reason ? ': ' + reason : '') };
+              }, { type: 'refund', reference: 'admin:' + a.username })
+            : Promise.resolve(null);
+          return doRefund.then(function (r) {
+            /* applyWallet re-loaded + saved the user itself; this
+             * handler's `u` still holds the PRE-refund wallet, so
+             * copy the two changed fields back or the saveUser below
+             * would overwrite the zeroed balance with the old one.
+             * (Only balance/withdrawableamount change in a refund.) */
+            if (r && r.wallet) {
+              u.wallet = u.wallet || {};
+              u.wallet.balance = r.wallet.balance;
+              u.wallet.withdrawableamount = r.wallet.withdrawableamount;
+            }
+            u.status = 'deleted';
+            u.deleted_at = iso(); u.deleted_by = a.username;
+            if (reason) { u.ban_reason = reason; }
+            return dbList('/sessions').then(function (all) {
+              var kills = [];
+              (all || []).forEach(function (s) {
+                if (s && s.user_id === u.id) { kills.push(dbDelete('/sessions/' + s.id).catch(function () {})); }
+              });
+              return Promise.all(kills);
+            }).then(function () {
+              return saveUser(u);
+            }).then(function () {
+              audit('admin.user_delete', a.id, 'user ' + u.username + ' deleted, refunded ' + refundAmt + (reason ? ' reason=' + reason : ''));
+              ok(res, { user: publicUser(u), refunded: refundAmt, message: 'User deleted' + (refundAmt > 0 ? ', ৳' + refundAmt + ' refunded' : '') });
+            });
+          });
+        }
+        else { return errJson(res, 400, 'Unknown action (ban|unban|suspend|activate|delete)'); }
         return saveUser(u).then(function () {
           audit('admin.user_' + action, a.id, 'user ' + u.username + ' -> ' + u.status +
             (reason ? ' reason=' + reason : ''));
@@ -2472,20 +2560,24 @@ var adminHandlers = {
       var userId = String(body.user_id || '');
       if (!userId) { return errJson(res, 400, 'user_id is required'); }
       if (!amount || amount <= 0) { return errJson(res, 400, 'amount must be positive'); }
-      if (type !== 'credit' && type !== 'debit') { return errJson(res, 400, 'type must be credit or debit'); }
+      /* v2.2.3: type 'refund' = a credit recorded as a refund (its own
+       * transaction type + audit trail), so the Admin can refund any user
+       * any amount for any reason. It credits the balance exactly like a
+       * credit, so it is withdrawable. */
+      if (type !== 'credit' && type !== 'debit' && type !== 'refund') { return errJson(res, 400, 'type must be credit, debit or refund'); }
       if (!reason) { return errJson(res, 400, 'reason is required (audit log)'); }
       var idemKey = req.headers['idempotency-key'] || body.idempotency_key || '';
       return idemCheck(idemKey).then(function (prev) {
         if (prev) { return ok(res, prev); }
         return applyWallet(userId, function (w) {
-          if (type === 'credit') { w.balance += amount; }
+          if (type === 'credit' || type === 'refund') { w.balance += amount; }
           else {
             if (w.balance - w.held < amount) { throw new Error('insufficient'); }
             w.balance -= amount;
           }
-          return { type: 'admin_' + type, amount: type === 'credit' ? amount : -amount,
-            note: 'Admin adjust by ' + a.username + ': ' + reason };
-        }, { type: 'admin_' + type, reference: 'admin:' + a.username }).then(function (r) {
+          return { type: type === 'refund' ? 'refund' : 'admin_' + type, amount: (type === 'credit' || type === 'refund') ? amount : -amount,
+            note: (type === 'refund' ? 'Refund by ' + a.username + ': ' : 'Admin adjust by ' + a.username + ': ') + reason };
+        }, { type: type === 'refund' ? 'refund' : 'admin_' + type, reference: 'admin:' + a.username }).then(function (r) {
           audit('admin.wallet_adjust', a.id, type + ' ' + amount + ' user=' + userId + ' reason=' + reason);
           var result = { wallet: r.wallet, transaction: r.tx, message: 'Wallet adjusted' };
           return idemStore(idemKey, result).then(function () { ok(res, result); });
@@ -3006,7 +3098,15 @@ var adminHandlers = {
       if (!a) { return; }
       var title = String(body.title || '').trim();
       var nbody = String(body.body || body.text || '').trim();
-      if (!title || !nbody) { return errJson(res, 400, 'title and body are required'); }
+      /* v2.2.3: two notification styles. "long" (default) = headline +
+       * full text exactly as written; the inbox shows the first 2 lines
+       * and expands to the whole text on tap. "short" = headline only —
+       * body may be empty; the inbox row shows just the title and the
+       * home-screen push shows just the headline. */
+      var style = String(body.style || 'long').trim().toLowerCase();
+      if (style !== 'short' && style !== 'long') { style = 'long'; }
+      if (!title) { return errJson(res, 400, 'title is required'); }
+      if (style === 'long' && !nbody) { return errJson(res, 400, 'body is required for a long notification'); }
       var category = String(body.category || 'announcements').trim();
       if (NOTIF_CATEGORIES.indexOf(category) < 0) {
         return errJson(res, 400, 'category must be one of: ' + NOTIF_CATEGORIES.join(', '));
@@ -3034,7 +3134,7 @@ var adminHandlers = {
         if (userId === null) { return errJson(res, 404, 'User not found: ' + target); }
         var id = newNotificationId();
         var n = { id: id, user_id: userId, category: category, title: title,
-          body: nbody, created_at: iso(), created_by: a.username };
+          body: nbody, style: style, created_at: iso(), created_by: a.username };
         return dbPut('/notifications/' + id, n).then(function () {
           audit('admin.notification_create', a.id,
             'notification ' + id + ' to ' + userId + ' (' + category + ')');
