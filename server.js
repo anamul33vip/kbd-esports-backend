@@ -4,6 +4,7 @@
  * adwatch/cfg/kbd/. No secret is stored in code or in RTDB.
  * Env vars: KBD_API_KEY, KBD_API_KEY_2 (second app key), MASTER_ADMIN_USER, MASTER_ADMIN_PASS, PORT.
  * Email (password-reset OTP): EMAILUX_API_KEY, EMAILUX_FROM, EMAILUX_FROM_NAME, EMAILUX_EXPERIENCE_ID, EMAILUX_API_URL.
+ * Push (FCM home-screen notifications): KBD_FCM_SERVICE_ACCOUNT (service-account JSON string), KBD_FCM_PROJECT_ID (as-anamul).
  *
  * HMAC (verified from smali LoginPage.D0 / y4/Q.h):
  *   signature = Base64(HMAC-SHA256(apiKey, endpointPath + timestampMillis + rawJsonBody))
@@ -2041,6 +2042,177 @@ function leaderboard(kind, res, req) {
   });
 }
 
+/* ---------------- FCM push (Firebase Cloud Messaging HTTP v1) ----------------
+ * Sends Admin notifications to the phone home screen (system notification),
+ * not just the in-app bell inbox. The bell-inbox write stays the fallback:
+ * if FCM is unconfigured or fails, the admin call still succeeds.
+ * Credential: service-account JSON in env KBD_FCM_SERVICE_ACCOUNT (full
+ * JSON string) + project in KBD_FCM_PROJECT_ID. NEVER commit the JSON,
+ * never log it, never put it in an error message. If either env var is
+ * unset, sending is skipped silently (returns {skipped:true}).
+ * The app (FIXED3+) is registered to Firebase project as-anamul; it
+ * subscribes to topic `all_users` and registers its token at
+ * POST /register_push_device.php. Old tokens (project
+ * khelobangladesh-98538) are dead — devices re-register on next launch
+ * after login on the new build. Zero new deps: built-in https + crypto. */
+var FCM_TOPIC = 'all_users';
+var FCM_SCOPE = 'https://www.googleapis.com/auth/firebase.messaging';
+var FCM_OAUTH_URL = 'https://oauth2.googleapis.com/token';
+var fcmCachedToken = null;
+function fcmBase64url(buf) {
+  return Buffer.from(buf).toString('base64')
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function fcmServiceAccount() {
+  var raw = process.env.KBD_FCM_SERVICE_ACCOUNT || '';
+  if (!raw) { return null; }
+  try {
+    var sa = JSON.parse(raw);
+    if (!sa.client_email || !sa.private_key) { return null; }
+    return sa;
+  } catch (e) { return null; }
+}
+function fcmHttpsJson(url, method, headers, bodyStr) {
+  return new Promise(function (resolve, reject) {
+    var u;
+    try { u = new URL(url); } catch (e) { reject(e); return; }
+    var req = https.request({
+      method: method, hostname: u.hostname, port: u.port || 443, path: u.pathname + u.search,
+      headers: headers
+    }, function (res) {
+      var chunks = [];
+      res.on('data', function (c) { chunks.push(c); });
+      res.on('end', function () {
+        var text = Buffer.concat(chunks).toString('utf8');
+        var j = null;
+        try { j = JSON.parse(text); } catch (e) {}
+        resolve({ status: res.statusCode, json: j, text: text });
+      });
+    });
+    req.on('error', reject);
+    if (bodyStr) { req.write(bodyStr); }
+    req.end();
+  });
+}
+function fcmMintAccessToken(sa) {
+  if (fcmCachedToken && fcmCachedToken.expiresAt > Date.now()) {
+    return Promise.resolve(fcmCachedToken.token);
+  }
+  var now = Math.floor(Date.now() / 1000);
+  var input = fcmBase64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' })) + '.' +
+    fcmBase64url(JSON.stringify({ iss: sa.client_email, scope: FCM_SCOPE,
+      aud: FCM_OAUTH_URL, iat: now, exp: now + 3600 }));
+  var sig;
+  try {
+    sig = crypto.sign('RSA-SHA256', Buffer.from(input, 'utf8'), sa.private_key);
+  } catch (e) { return Promise.reject(new Error('FCM JWT sign failed: ' + e.message)); }
+  var jwt = input + '.' + fcmBase64url(sig);
+  var body = 'grant_type=' + encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer') +
+    '&assertion=' + encodeURIComponent(jwt);
+  return fcmHttpsJson(FCM_OAUTH_URL, 'POST',
+    { 'Content-Type': 'application/x-www-form-urlencoded' }, body).then(function (r) {
+    if (r.status < 200 || r.status >= 300 || !r.json || !r.json.access_token) {
+      throw new Error('FCM OAuth2 token exchange failed: HTTP ' + r.status);
+    }
+    fcmCachedToken = { token: r.json.access_token,
+      expiresAt: Date.now() + ((r.json.expires_in || 3600) - 60) * 1000 };
+    return fcmCachedToken.token;
+  });
+}
+function fcmSendMessage(sa, projectId, message) {
+  return fcmMintAccessToken(sa).then(function (accessToken) {
+    var url = 'https://fcm.googleapis.com/v1/projects/' + projectId + '/messages:send';
+    return fcmHttpsJson(url, 'POST', { 'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + accessToken },
+      JSON.stringify({ message: message }));
+  }).then(function (r) {
+    if (r.status >= 200 && r.status < 300) { return { ok: true, name: (r.json && r.json.name) || '' }; }
+    var err = new Error('FCM send failed: HTTP ' + r.status + ' ' +
+      ((r.json && r.json.error && r.json.error.message) || 'unknown'));
+    err.status = r.status;
+    err.fcmError = (r.json && r.json.error) || null;
+    throw err;
+  });
+}
+function fcmBuildMessage(target, title, body, category) {
+  var m = { notification: { title: title, body: body },
+    data: { title: title, body: body, category: category || 'announcements' },
+    android: { priority: 'high' } };
+  if (target.topic) { m.topic = target.topic; }
+  if (target.token) { m.token = target.token; }
+  return m;
+}
+function fcmIsDeadTokenError(e) {
+  if (!e) { return false; }
+  if (e.status === 404) { return true; }
+  var msg = String((e.fcmError && e.fcmError.message) || e.message || '');
+  return e.status === 400 && /not registered|not a valid.*registration token|invalid.*registration token/i.test(msg);
+}
+function fcmSendToTokens(sa, projectId, tokens, title, body, category) {
+  var seen = {}, list = [];
+  (tokens || []).forEach(function (t) {
+    t = String(t || '').trim();
+    if (t && !seen[t]) { seen[t] = true; list.push(t); }
+  });
+  var results = { sent: 0, failed: 0, deadTokens: [], attempted: list.length };
+  var idx = 0;
+  function worker() {
+    if (idx >= list.length) { return Promise.resolve(); }
+    var token = list[idx++];
+    return fcmSendMessage(sa, projectId, fcmBuildMessage({ token: token }, title, body, category))
+      .then(function () { results.sent++; })
+      .catch(function (e) {
+        results.failed++;
+        if (fcmIsDeadTokenError(e)) { results.deadTokens.push(token); }
+        else { console.error('[fcm] token send failed:', e.message); }
+      })
+      .then(worker);
+  }
+  var workers = [], n = Math.max(1, Math.min(5, list.length || 1)), i;
+  for (i = 0; i < n; i++) { workers.push(worker()); }
+  return Promise.all(workers).then(function () { return results; });
+}
+/* Push for one /notifications row. Broadcast (user_id 'all') -> one topic
+ * send to all_users. Targeted -> fan-out to that user's stored tokens,
+ * pruning rows FCM reports dead. Never throws; returns a summary. */
+function fcmPushForNotification(n) {
+  var projectId = process.env.KBD_FCM_PROJECT_ID || '';
+  var sa = fcmServiceAccount();
+  if (!projectId || !sa) {
+    return Promise.resolve({ skipped: true, reason: 'FCM not configured' });
+  }
+  var title = String(n.title || ''), body = String(n.body || '');
+  var category = String(n.category || 'announcements');
+  if (String(n.user_id || 'all') === 'all') {
+    return fcmSendMessage(sa, projectId, fcmBuildMessage({ topic: FCM_TOPIC }, title, body, category))
+      .then(function (r) { return { mode: 'topic', topic: FCM_TOPIC, sent: 1, name: r.name }; })
+      .catch(function (e) { return { mode: 'topic', topic: FCM_TOPIC, sent: 0, error: e.message }; });
+  }
+  return dbList('/push_devices').then(function (rows) {
+    var mine = (rows || []).filter(function (r) { return String(r.user_id || '') === String(n.user_id); });
+    var tokens = mine.map(function (r) { return r.fcm_token; });
+    if (!tokens.length) {
+      return { mode: 'targeted', user_id: n.user_id, sent: 0, reason: 'no push devices for user' };
+    }
+    return fcmSendToTokens(sa, projectId, tokens, title, body, category).then(function (res) {
+      var cleanups = [];
+      res.deadTokens.forEach(function (tok) {
+        mine.forEach(function (r) {
+          if (r.fcm_token === tok) {
+            cleanups.push(dbDelete('/push_devices/' + r.id).catch(function () {}));
+          }
+        });
+      });
+      return Promise.all(cleanups).then(function () {
+        res.mode = 'targeted';
+        res.user_id = n.user_id;
+        res.pruned = res.deadTokens.length;
+        return res;
+      });
+    });
+  }).catch(function (e) { return { mode: 'targeted', error: e.message }; });
+}
+
 /* ---------------- ADMIN API (/admin/...) ---------------- */
 var ALL_PERMS = ['users', 'wallet', 'deposits', 'withdrawals', 'matches',
   'banners', 'notices', 'payments', 'admin_create', 'settings', 'logs'];
@@ -2792,6 +2964,13 @@ var adminHandlers = {
         return dbPut('/notifications/' + id, n).then(function () {
           audit('admin.notification_create', a.id,
             'notification ' + id + ' to ' + userId + ' (' + category + ')');
+          /* Fire-and-forget home-screen push; the bell-inbox row above
+           * is the fallback, so a push failure never fails this call. */
+          fcmPushForNotification(n).then(function (r) {
+            console.log('[fcm] notification ' + id + ' ' + JSON.stringify(r));
+          }).catch(function (e) {
+            console.error('[fcm] notification ' + id + ' failed:', e.message);
+          });
           ok(res, { notification: n, message: 'Notification created' });
         });
       });
