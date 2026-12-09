@@ -2008,8 +2008,11 @@ var adminHandlers = {
           return errJson(res, 401, 'Invalid admin credentials');
         }
         var token = randToken();
+        /* Admin sessions last 30 days (was 12h): the master admin was
+         * silently logged out every 12h and every action then failed
+         * with a bare 'Admin authentication required' toast. */
         return dbPut('/admin_sessions/' + token, { token: token, admin_id: a.id,
-          expires_at: nowMs() + 12 * 3600 * 1000, created_at: iso() }).then(function () {
+          expires_at: nowMs() + 30 * 24 * 3600 * 1000, created_at: iso() }).then(function () {
           audit('admin.login', a.id, 'admin login ' + a.username);
           ok(res, { token: token, role: a.role, permissions: a.permissions || {},
             admin: publicAdmin(a) });
