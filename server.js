@@ -1544,6 +1544,12 @@ var userHandlers = {
     });
   },
 
+  /* POST /nexus/webhook — server-to-server push from Nexus Gateway
+   * (v4.0.3). No user auth: authenticated by the shared webhook
+   * secret when set (see nexusWebhookHandler) and always re-verified
+   * against Nexus with the API key before any wallet action. */
+  'POST /nexus/webhook': nexusWebhookHandler,
+
   /* GET /get_payment_methods.php */
   'GET /get_payment_methods.php': function (req, res) {
     return getSettings().then(function (s) {
@@ -1996,13 +2002,34 @@ function depositBonusFor(amount, cfg) {
           return dbPut('/deposits_by_txn/' + safeKey(method + '_' + txnid.toUpperCase()), { uid: did });
         }).then(function () {
           audit('deposit.request', u.id, 'deposit ' + amount + ' via ' + method + ' txn ' + txnid);
-          /* Nexus auto-verify (fire-and-forget): creates the matching
-           * Nexus payment so a reported SMS can verify this deposit.
-           * Never blocks the response and never fails the deposit. */
-          nexusLinkDeposit(dep, s).catch(function () {});
-          var result = { message: 'Deposit submitted. It will be verified by an admin and added to your wallet.',
-            deposit_id: did, id: did, txnid: txnid, amount: amount, status: 'pending' };
-          return idemStore(idemKey, result).then(function () { ok(res, result); });
+          /* Nexus instant verify (v4.0.3): link, then verify RIGHT AWAY
+           * (bounded wait) instead of leaving it to the 10-minute tick.
+           * The SMS usually arrived before the user submitted the TrxID,
+           * so the Nexus create already matched it — the deposit can be
+           * approved within seconds of submit, and the response reports
+           * the real status. Never blocks past the bound and never fails
+           * the deposit: on timeout/error the deposit stays pending and
+           * the Nexus push / tick covers it. */
+          var nexusFast = nexusLinkDeposit(dep, s).then(function () {
+            return dbGet('/deposits/' + safeKey(dep.id));
+          }).then(function (d2) {
+            if (d2 && d2.nexus_payment_id) {
+              return nexusVerifyOne(d2, { checked: 0, approved: 0, rejected: 0,
+                flagged: 0, left_pending: 0, unavailable: 0, linked: 0 });
+            }
+          }).catch(function () {});
+          var nexusBound = new Promise(function (resolve) { setTimeout(resolve, 8000); });
+          return Promise.race([nexusFast, nexusBound]).then(function () {
+            return dbGet('/deposits/' + safeKey(dep.id));
+          }).then(function (d3) {
+            var finalStatus = (d3 && d3.status) || 'pending';
+            var finalMsg = 'Deposit submitted. It will be verified by an admin and added to your wallet.';
+            if (finalStatus === 'approved') { finalMsg = 'Deposit verified and added to your wallet.'; }
+            else if (finalStatus === 'rejected') { finalMsg = 'Deposit rejected: ' + String((d3 && d3.reject_reason) || 'TrxID could not be verified.'); }
+            var result = { message: finalMsg,
+              deposit_id: did, id: did, txnid: txnid, amount: amount, status: finalStatus };
+            return idemStore(idemKey, result).then(function () { ok(res, result); });
+          });
         });
       });
     });
@@ -9049,16 +9076,30 @@ var V4_KB = [
 ];
 
 
-/* ---------------- NEXUS GATEWAY AUTO-VERIFY (v4.0.2) ----------------
+/* ---------------- NEXUS GATEWAY AUTO-VERIFY (v4.0.3) ----------------
  * KBD is the FIRST app wired to Nexus — the wiring is generic: any app
  * connects the same way (own Nexus application + per-app API key, see
  * Nexus API.md "External API v1"). Nexus is the source of truth for
  * whether a real payment SMS matched; this backend never invents a
  * verification. Env: KBD_NEXUS_API_KEY (secret, Render env only — never
  * hardcode it, never log it), KBD_NEXUS_API_URL (default the live Nexus
- * URL; http: only for local test stubs). If the key is unset or Nexus
- * is unreachable, deposits keep working exactly as before (pending +
- * manual/admin approval) — Nexus can never lose or block a deposit. */
+ * URL; http: only for local test stubs), KBD_NEXUS_WEBHOOK_SECRET
+ * (optional shared secret for the Nexus push — same value as Nexus
+ * NEXUS_PUSH_SECRET; when set, push signatures are verified; when
+ * unset, pushes are accepted as unverified TRIGGERS only and every
+ * action is re-verified against Nexus with the API key first).
+ * Speed (v4.0.3): verification is now INSTANT, three paths, in order —
+ *  (1) PUSH: Nexus POSTs /nexus/webhook the moment a payment matches /
+ *      mismatches / is rejected (SMS-time AND create-time), and this
+ *      backend verifies + approves within seconds.
+ *  (2) SYNC: deposit submit links to Nexus and verifies immediately
+ *      (bounded 8s wait) — the SMS usually arrived before the user
+ *      submitted the TrxID, so the create already matched it.
+ *  (3) TICK: the 10-minute automation tick sweep remains as a
+ *      safety-net fallback for anything the push + sync paths miss.
+ * If the key is unset or Nexus is unreachable, deposits keep working
+ * exactly as before (pending + manual/admin approval) — Nexus can
+ * never lose or block a deposit. */
 var NEXUS_DEFAULT_URL = 'https://nexus-gateway-56dk.onrender.com';
 function nexusBase() {
   return String(process.env.KBD_NEXUS_API_URL || NEXUS_DEFAULT_URL).replace(/\/+$/, '');
@@ -9325,6 +9366,108 @@ function nexusVerifyOne(dep, out) {
       });
     });
   }).catch(function () { out.left_pending++; });
+}
+
+/* ---------------- NEXUS INSTANT PUSH RECEIVER (v4.0.3) ----------------
+ * POST /nexus/webhook — Nexus calls this the moment a payment matches,
+ * mismatches, or is rejected (SMS-time and create-time). The push body
+ * is NEVER trusted for the credit decision: whatever arrives, this
+ * handler only ever runs nexusVerifyOne(), which re-reads the deposit
+ * and re-verifies the payment against Nexus with the API key before
+ * approving / rejecting / flagging anything. A forged or replayed push
+ * therefore cannot credit a wallet — at worst it triggers one extra
+ * Nexus lookup for a deposit that is already decided.
+ * Signature (when KBD_NEXUS_WEBHOOK_SECRET is set): header
+ * X-Nexus-Signature: sha256=<hex>, hex = HMAC-SHA256(SHA256(secret),
+ * raw_body) — the same convention as Nexus registered webhooks. A bad
+ * or missing signature is a 401 and the push is ignored. When the
+ * secret is unset the endpoint still accepts pushes (the API
+ * re-verification above is the real authentication) and logs a warning.
+ * The 200 ack is sent immediately; verification runs async so a slow
+ * Nexus can never make Nexus's 5s push timeout fail the delivery.
+ * Rate limit: 60 pushes/min per IP — a flood of unknown payment_ids
+ * costs at most one deposits scan each, never a Nexus call. */
+var NEXUS_WEBHOOK_RATE = {};
+function nexusWebhookSecret() { return String(process.env.KBD_NEXUS_WEBHOOK_SECRET || ''); }
+function nexusVerifyPushSignature(raw, sigHeader) {
+  var secret = nexusWebhookSecret();
+  if (!secret) { return true; }
+  var sig = String(sigHeader || '');
+  if (sig.indexOf('sha256=') !== 0) { return false; }
+  var keyHex = crypto.createHash('sha256').update(secret, 'utf8').digest('hex');
+  var expect = crypto.createHmac('sha256', keyHex).update(String(raw || ''), 'utf8').digest('hex');
+  var got = sig.slice(7);
+  if (got.length !== expect.length) { return false; }
+  try { return crypto.timingSafeEqual(Buffer.from(got, 'utf8'), Buffer.from(expect, 'utf8')); }
+  catch (e) { return false; }
+}
+function nexusWebhookHandler(req, res, body, raw) {
+  var now = Date.now();
+  var ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown';
+  var win = NEXUS_WEBHOOK_RATE[ip];
+  if (!win || now - win.start > 60000) { win = NEXUS_WEBHOOK_RATE[ip] = { start: now, n: 0 }; }
+  win.n++;
+  if (win.n > 60) { return errJson(res, 429, 'Too many webhook pushes'); }
+  var b = isObj(body) ? body : {};
+  var event = String(b.event || '');
+  if (!nexusVerifyPushSignature(raw, req.headers['x-nexus-signature'])) {
+    console.error('[nexus-push] rejected push with bad signature, event=' + event);
+    return errJson(res, 401, 'Invalid webhook signature');
+  }
+  if (!nexusWebhookSecret()) {
+    console.error('[nexus-push] WARNING: KBD_NEXUS_WEBHOOK_SECRET is not set — accepting unverified push as trigger only (action still re-verified via Nexus API)');
+  }
+  if (event === 'test' || !event) { return ok(res, { received: true, action: 'ignored' }); }
+  if (['payment_matched', 'payment_verified', 'payment_failed'].indexOf(event) < 0) {
+    return ok(res, { received: true, action: 'ignored' });
+  }
+  var pay = isObj(b.payment) ? b.payment : {};
+  var payId = String(pay.id || '');
+  var trxid = String(pay.trxid || '');
+  var provider = String(pay.provider || '').toLowerCase();
+  if (!payId && !trxid) { return ok(res, { received: true, action: 'ignored' }); }
+  /* Ack first, verify after — Nexus times out pushes at 5s. */
+  ok(res, { received: true, action: 'verify' });
+  var out = { checked: 0, approved: 0, rejected: 0, flagged: 0, left_pending: 0, unavailable: 0, linked: 0 };
+  dbList('/deposits').then(function (all) {
+    var dep = null;
+    var i;
+    if (payId) {
+      for (i = 0; i < all.length; i++) {
+        if (all[i].status === 'pending' && String(all[i].nexus_payment_id || '') === payId) { dep = all[i]; break; }
+      }
+    }
+    if (dep) { return dep; }
+    /* Race cover: the push can arrive before the deposit-submit link
+     * patch lands (Nexus fires at create-time, KBD patches the id
+     * after the create returns). Fall back to method+TrxID, which
+     * uniquely identifies the deposit, and link it now. */
+    if (provider && trxid) {
+      return v4FindPendingDeposit(provider, trxid).then(function (d2) {
+        if (!d2) { return null; }
+        if (!d2.nexus_payment_id && payId) {
+          return dbPatch('/deposits/' + d2.id, { nexus_payment_id: payId, nexus_status: pay.status || '' }).then(function () {
+            d2.nexus_payment_id = payId;
+            return d2;
+          }).catch(function () { return d2; });
+        }
+        return d2;
+      });
+    }
+    return null;
+  }).then(function (dep) {
+    if (!dep) {
+      console.error('[nexus-push] ' + event + ' — no pending KBD deposit for Nexus payment ' + (payId || trxid));
+      return;
+    }
+    return nexusVerifyOne(dep, out).then(function () {
+      console.error('[nexus-push] ' + event + ' deposit ' + dep.id + ' -> approved=' + out.approved +
+        ' rejected=' + out.rejected + ' flagged=' + out.flagged + ' left_pending=' + out.left_pending +
+        ' unavailable=' + out.unavailable);
+    });
+  }).catch(function (e) {
+    console.error('[nexus-push] handler error: ' + (e && e.message || e));
+  });
 }
 
 /* ---------------- v4.0 AUTO VERIFY HELPERS ----------------
@@ -10371,6 +10514,7 @@ var server = http.createServer(function (req, res) {
     }
     // maintenance mode: block user endpoints (not admin, not update/ban checks)
     var maintExempt = pathname === '/get_app_update.php' || pathname === '/check_ban.php' ||
+      pathname === '/nexus/webhook' ||
       pathname.indexOf('/admin/') === 0;
     var run = function () {
       try {
