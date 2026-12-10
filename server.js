@@ -218,6 +218,16 @@ function genImageFilename(slot) {
 /* ---------------- utils ---------------- */
 function nowMs() { return Date.now(); }
 function iso() { return new Date().toISOString(); }
+/* Dhaka calendar date (YYYY-MM-DD) for an ISO timestamp or now.
+ * Daily limits are a Bangladesh-user concept — grouping by UTC date
+ * wrongly blocks a new Dhaka day's first request when the previous
+ * request fell late in the UTC day (and vice versa). Dhaka is UTC+6,
+ * no DST, so a fixed +6h shift is exact. */
+function dhakaDay(s) {
+  var d = s ? new Date(String(s)) : new Date();
+  if (isNaN(d.getTime())) { return ''; }
+  return new Date(d.getTime() + 6 * 3600 * 1000).toISOString().slice(0, 10);
+}
 /* Format an ISO timestamp as Dhaka "YYYY-MM-DD HH:mm" for display (the
  * My Matches screen shows join_time as plain text). Returns '' for empty
  * input and the raw string when unparseable — never throws. */
@@ -597,7 +607,7 @@ var DEFAULT_SETTINGS = {
   payment: { bkash: '', bkash_merchant: '', nagad: '', rocket: '' },
   addmoney: { min: 50, max: 25000, bkash_min: 50, bkash_max: 25000,
     nagad_min: 50, nagad_max: 25000, rocket_min: 50, rocket_max: 25000 },
-  withdraw: { min: 100, max: 25000, daily_max_count: 1, daily_max_amount: 500 },
+  withdraw: { min: 100, max: 25000, daily_max_count: 3, daily_max_amount: 25000 },
   deposit_bonus: { tiers: [ { min_amount: 299, bonus: 50 },
     { min_amount: 499, bonus: 100 }, { min_amount: 999, bonus: 250 } ] },
   leaderboard: { total_prize: 2000,
@@ -1627,14 +1637,15 @@ var userHandlers = {
         if (['bkash', 'nagad', 'rocket'].indexOf(method) < 0) { return errJson(res, 400, 'Select a valid payment method'); }
         if (!mobile) { return errJson(res, 400, 'Mobile number is required'); }
         // Daily withdraw limits (settings.withdraw.daily_max_count / daily_max_amount).
+        // "Today" is the Dhaka calendar day, not UTC (see dhakaDay).
         var dmc = int(lim.daily_max_count, 0), dma = num(lim.daily_max_amount, 0);
-        var today = iso().slice(0, 10);
+        var today = dhakaDay();
         var dailyCheck = Promise.resolve();
         if (dmc > 0 || dma > 0) {
           dailyCheck = dbList('/withdrawals').then(function (all) {
             var mine = all.filter(function (x) {
               return x.user_id === u.id && (x.status === 'pending' || x.status === 'approved') &&
-                String(x.created_at || '').slice(0, 10) === today;
+                dhakaDay(x.created_at) === today;
             });
             var sum = 0; mine.forEach(function (x) { sum += num(x.amount, 0); });
             if (dmc > 0 && mine.length >= dmc) {
@@ -1644,7 +1655,8 @@ var userHandlers = {
             }
             if (dma > 0 && sum + amount > dma) {
               errJson(res, 400, 'Daily withdraw amount limit is ৳' + dma +
-                ' (you have already requested ৳' + sum + ' today)',
+                ' (you have already requested ৳' + sum + ' today; this ৳' + amount +
+                ' request would exceed it)',
                 { error_code: 'DAILY_WITHDRAW_AMOUNT', daily_max_amount: dma, today_total: sum });
               return true;
             }
