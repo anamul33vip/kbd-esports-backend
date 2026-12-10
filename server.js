@@ -1996,6 +1996,10 @@ function depositBonusFor(amount, cfg) {
           return dbPut('/deposits_by_txn/' + safeKey(method + '_' + txnid.toUpperCase()), { uid: did });
         }).then(function () {
           audit('deposit.request', u.id, 'deposit ' + amount + ' via ' + method + ' txn ' + txnid);
+          /* Nexus auto-verify (fire-and-forget): creates the matching
+           * Nexus payment so a reported SMS can verify this deposit.
+           * Never blocks the response and never fails the deposit. */
+          nexusLinkDeposit(dep, s).catch(function () {});
           var result = { message: 'Deposit submitted. It will be verified by an admin and added to your wallet.',
             deposit_id: did, id: did, txnid: txnid, amount: amount, status: 'pending' };
           return idemStore(idemKey, result).then(function () { ok(res, result); });
@@ -8977,6 +8981,8 @@ function v4RunTick() {
     });
   }).then(function () {
     return v4AutoVerifySweep().then(function (av) { out.auto_verify = av; });
+  }).then(function () {
+    return nexusVerifySweep().then(function (nv) { out.nexus_verify = nv; });
   }).then(function () { return out; }).catch(function () { return out; });
 }
 
@@ -9042,6 +9048,284 @@ var V4_KB = [
     related_endpoint: 'POST /admin/login.php' }
 ];
 
+
+/* ---------------- NEXUS GATEWAY AUTO-VERIFY (v4.0.2) ----------------
+ * KBD is the FIRST app wired to Nexus — the wiring is generic: any app
+ * connects the same way (own Nexus application + per-app API key, see
+ * Nexus API.md "External API v1"). Nexus is the source of truth for
+ * whether a real payment SMS matched; this backend never invents a
+ * verification. Env: KBD_NEXUS_API_KEY (secret, Render env only — never
+ * hardcode it, never log it), KBD_NEXUS_API_URL (default the live Nexus
+ * URL; http: only for local test stubs). If the key is unset or Nexus
+ * is unreachable, deposits keep working exactly as before (pending +
+ * manual/admin approval) — Nexus can never lose or block a deposit. */
+var NEXUS_DEFAULT_URL = 'https://nexus-gateway-56dk.onrender.com';
+function nexusBase() {
+  return String(process.env.KBD_NEXUS_API_URL || NEXUS_DEFAULT_URL).replace(/\/+$/, '');
+}
+function nexusKey() { return String(process.env.KBD_NEXUS_API_KEY || ''); }
+/* One Nexus JSON call. Resolves {status, json} on HTTP 2xx with ok:true;
+ * rejects otherwise (network error, timeout, non-2xx). The API key is
+ * never logged or included in any error. */
+function nexusCall(method, path, body) {
+  return new Promise(function (resolve, reject) {
+    var key = nexusKey();
+    if (!key) { reject(new Error('nexus key not configured')); return; }
+    var payload = body ? JSON.stringify(body) : '';
+    var u;
+    try { u = new URL(nexusBase() + path); }
+    catch (e) { reject(new Error('bad nexus url')); return; }
+    var mod = u.protocol === 'http:' ? http : https;
+    var req = mod.request({
+      method: method,
+      hostname: u.hostname,
+      port: u.port ? parseInt(u.port, 10) : (u.protocol === 'http:' ? 80 : 443),
+      path: u.pathname + (u.search || ''),
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'X-API-Key': key,
+        'Content-Length': Buffer.byteLength(payload)
+      }
+    }, function (res) {
+      var chunks = [];
+      res.on('data', function (d) { chunks.push(d); });
+      res.on('end', function () {
+        var reply = Buffer.concat(chunks).toString('utf8');
+        var j = null;
+        try { j = JSON.parse(reply); } catch (e) { j = null; }
+        if (res.statusCode >= 200 && res.statusCode < 300 && j && j.ok) {
+          resolve({ status: res.statusCode, json: j });
+        } else {
+          reject(new Error('nexus HTTP ' + res.statusCode));
+        }
+      });
+    });
+    req.setTimeout(30000, function () {
+      try { req.destroy(new Error('nexus request timeout')); } catch (e) {}
+    });
+    req.on('error', function (e) { reject(new Error('nexus request failed')); });
+    if (payload) { req.write(payload); }
+    req.end();
+  });
+}
+/* Create the matching Nexus payment for a KBD deposit. Resolves the
+ * Nexus payment object, or null when Nexus is unavailable / the key is
+ * missing. A Nexus REJECTED payment (duplicate / invalid TrxID) is a
+ * real answer, not a failure — it is returned so the sweep can act. */
+function nexusCreatePayment(dep, receiver) {
+  if (!nexusKey()) { return Promise.resolve(null); }
+  return nexusCall('POST', '/api/v1/payments', {
+    provider: dep.method, trxid: dep.txnid, amount: num(dep.amount, 0),
+    sender_number: dep.sender_number || '', receiver_account: receiver || ''
+  }).then(function (r) { return (r.json && r.json.payment) || null; })
+  .catch(function () { return null; });
+}
+/* Ask Nexus whether the payment behind a KBD deposit was verified.
+ * Resolves {verified, status, ...} or null when Nexus is unreachable. */
+function nexusVerifyPayment(dep) {
+  return nexusCall('POST', '/api/v1/payments/verify',
+    { trxid: dep.txnid, provider: dep.method })
+    .then(function (r) { return r.json || null; })
+    .catch(function () { return null; });
+}
+/* Full Nexus payment detail (status + mismatch flags + reject reason)
+ * for a KBD deposit — scoped to THIS deposit's own Nexus payment via
+ * ?payment_id=, so a later duplicate record for the same TrxID can
+ * never be mistaken for this deposit's payment. Resolves the payment
+ * object or null. */
+function nexusPaymentDetail(dep) {
+  var path = '/api/v1/payments/' + encodeURIComponent(String(dep.txnid || ''));
+  if (dep.nexus_payment_id) { path += '?payment_id=' + encodeURIComponent(String(dep.nexus_payment_id)); }
+  return nexusCall('GET', path)
+    .then(function (r) { return (r.json && r.json.payment) || null; })
+    .catch(function () { return null; });
+}
+/* Link a fresh KBD deposit to Nexus (fire-and-forget from
+ * depositRequest). Never throws, never delays the user response.
+ * Stores nexus_payment_id + nexus_status on the deposit row so the
+ * sweep can verify it. On transport failure the deposit is left
+ * unlinked with nexus_link_attempted_at stamped — the sweep retries
+ * the create (bounded: once per hour) so a cold/slow Nexus cannot
+ * silently strand a deposit. */
+function nexusLinkDeposit(dep, settings) {
+  if (!nexusKey()) { return Promise.resolve(); }
+  var p = ((settings || {}).payment || {});
+  var receiver = p[dep.method] || '';
+  return nexusCreatePayment(dep, receiver).then(function (pay) {
+    if (!pay) {
+      return dbPatch('/deposits/' + dep.id, { nexus_link_attempted_at: iso(), nexus_link_error: 'unavailable' }).catch(function () {});
+    }
+    var patch = { nexus_payment_id: pay.id, nexus_status: pay.status, nexus_linked_at: iso() };
+    if (pay.status === 'REJECTED') { patch.nexus_reject_reason = pay.reject_reason || pay.error_code || ''; }
+    return dbPatch('/deposits/' + dep.id, patch).catch(function () {});
+  }).catch(function () {
+    return dbPatch('/deposits/' + dep.id, { nexus_link_attempted_at: iso(), nexus_link_error: 'unavailable' }).catch(function () {});
+  });
+}
+var V4_NEXUS_ADMIN = { id: 'nexus-verify', username: 'nexus-verify' };
+/* Nexus sweep (runs from the automation tick, after the SMS sweep).
+ * For every pending KBD deposit with a Nexus linkage: ask Nexus.
+ *  verified=true            -> approve via the shared executor (the
+ *    sweep re-reads the deposit and requires status 'pending', so a
+ *    second tick can never double-credit) + user notification + audit.
+ *  Nexus REJECTED duplicate -> reject "এই TrxID আগেই ব্যবহার হয়েছে".
+ *  Nexus REJECTED invalid   -> reject "TrxID সঠিক নয়".
+ *  Nexus REJECTED other     -> leave pending for a human (never guess).
+ *  PENDING_REVIEW + mismatch flags -> flag auto_verify_flag (same shape
+ *    as the SMS sweep) + audit, leave pending. Never auto-approve or
+ *    auto-reject on a mismatch.
+ *  Nexus unreachable        -> leave pending, count unavailable.
+ * Unlinked pending deposits (create failed at deposit time, or created
+ * before the key was set) are retried for a Nexus create first —
+ * bounded to deposits < 24h old and at most once per hour each. */
+function nexusVerifySweep() {
+  var out = { checked: 0, approved: 0, rejected: 0, flagged: 0,
+    left_pending: 0, unavailable: 0, linked: 0, skipped_no_key: false };
+  var now = Date.now();
+  return dbList('/deposits').then(function (deps) {
+    var pending = deps.filter(function (d) { return d.status === 'pending'; });
+    var linked = pending.filter(function (d) { return !!d.nexus_payment_id; });
+    var unlinked = pending.filter(function (d) {
+      if (d.nexus_payment_id) { return false; }
+      if (d.auto_verify_flag) { return false; }
+      var created = Date.parse(String(d.created_at || ''));
+      if (isNaN(created) || now - created > 24 * 3600 * 1000) { return false; }
+      var lastTry = Date.parse(String(d.nexus_link_attempted_at || ''));
+      if (!isNaN(lastTry) && now - lastTry <= 3600 * 1000) { return false; }
+      return true;
+    });
+    if (!linked.length && !unlinked.length) { return out; }
+    if (!nexusKey()) {
+      out.skipped_no_key = true;
+      out.left_pending = linked.length + unlinked.length;
+      console.error('[nexus] KBD_NEXUS_API_KEY is not set — ' + out.left_pending + ' pending deposit(s) left for manual review');
+      return out;
+    }
+    var chain = Promise.resolve();
+    /* (0) Retry the Nexus create for unlinked deposits, then verify
+     * them in the same pass when the create succeeds. */
+    unlinked.forEach(function (dep) {
+      chain = chain.then(function () {
+        return dbGet('/deposits/' + safeKey(dep.id)).then(function (d) {
+          if (!d || d.status !== 'pending' || d.nexus_payment_id) { return; }
+          return getSettings().then(function (s) {
+            return nexusLinkDeposit(d, s).then(function () {
+              return dbGet('/deposits/' + safeKey(d.id));
+            }).then(function (d2) {
+              if (d2 && d2.nexus_payment_id) { out.linked++; return nexusVerifyOne(d2, out); }
+              out.left_pending++;
+            });
+          });
+        });
+      });
+    });
+    linked.forEach(function (dep) {
+      chain = chain.then(function () { return nexusVerifyOne(dep, out); });
+    });
+    return chain.then(function () { return out; });
+  }).catch(function (e) {
+    console.error('[nexus] sweep error: ' + (e && e.message || e));
+    return out;
+  });
+}
+/* Verify ONE pending deposit against Nexus. Re-reads the row first and
+ * acts only while it is still pending. Returns a promise; never throws. */
+function nexusVerifyOne(dep, out) {
+  return dbGet('/deposits/' + safeKey(dep.id)).then(function (d) {
+    if (!d || d.status !== 'pending') { return; }
+    if (d.auto_verify_flag) { out.left_pending++; return; }
+    if (!d.nexus_payment_id) { out.left_pending++; return; }
+    out.checked++;
+    return nexusVerifyPayment(d).then(function (vr) {
+      if (!vr) {
+        out.unavailable++; out.left_pending++;
+        return;
+      }
+      /* Branch on THIS deposit's own Nexus payment (payment_id-scoped
+       * detail), not on the verify status alone: the verify answer is
+       * about the TrxID across the app, while the detail is about the
+       * payment this deposit created. A REJECTED own-payment is always
+       * a reject; an approval needs BOTH verified=true AND this
+       * payment SMS_MATCHED + credited — a TrxID credited under a
+       * different record must never auto-approve this deposit. */
+      return nexusPaymentDetail(d).then(function (det) {
+        if (!det) {
+          audit('nexus_verify.no_detail', 'nexus-verify',
+            'deposit ' + d.id + ' Nexus detail unavailable — left pending');
+          out.left_pending++;
+          return;
+        }
+        if (det.status === 'REJECTED') {
+          var reason = det.reject_reason || det.error_code || '';
+          if (reason === 'duplicate_trxid' || reason === 'DUPLICATE_TRXID') {
+            return v4DoDepositReject(d, V4_NEXUS_ADMIN, 'এই TrxID আগেই ব্যবহার হয়েছে').then(function () {
+              audit('nexus_verify.reject_duplicate', 'nexus-verify',
+                'deposit ' + d.id + ' auto-rejected: duplicate TrxID ' + d.txnid);
+              out.rejected++;
+            });
+          }
+          if (reason === 'invalid_trxid_format' || reason === 'INVALID_TRXID') {
+            return v4DoDepositReject(d, V4_NEXUS_ADMIN, 'TrxID সঠিক নয়').then(function () {
+              audit('nexus_verify.reject_format', 'nexus-verify',
+                'deposit ' + d.id + ' auto-rejected: bad TrxID format for ' + d.method);
+              out.rejected++;
+            });
+          }
+          audit('nexus_verify.rejected_other', 'nexus-verify',
+            'deposit ' + d.id + ' Nexus REJECTED (' + reason + ') — left pending for manual review');
+          out.left_pending++;
+          return;
+        }
+        if (vr.verified === true && det.status === 'SMS_MATCHED' && det.credited === true) {
+          return v4DoDepositApprove(d, V4_NEXUS_ADMIN, '').then(function () {
+            return writeNotification(d.user_id, 'wallet', 'Deposit approved',
+              'Your deposit of ৳' + num(d.amount, 0) + ' via ' + d.method +
+              ' (TxnID ' + d.txnid + ') was verified via Nexus and approved.').then(function () {
+              audit('nexus_verify.approve', 'nexus-verify',
+                'deposit ' + d.id + ' auto-approved via Nexus: ' + d.method + ' ' + d.txnid + ' ৳' + num(d.amount, 0));
+              out.approved++;
+            });
+          });
+        }
+        if (vr.verified === true) {
+          /* The TrxID was credited under a DIFFERENT Nexus record than
+           * this deposit's own payment. Never auto-approve on another
+           * record's credit — a human decides. */
+          audit('nexus_verify.verified_other', 'nexus-verify',
+            'deposit ' + d.id + ' TrxID credited under another Nexus record (own payment ' + det.status + ') — left pending');
+          out.left_pending++;
+          return;
+        }
+        if (det.status === 'PENDING_REVIEW') {
+          var flags = det.flags || {};
+          var freason = flags.amount_mismatch ? 'amount_mismatch'
+            : (flags.sender_mismatch ? 'sender_mismatch'
+            : (flags.receiver_mismatch ? 'receiver_mismatch' : ''));
+          if (freason) {
+            var flag = { expected: num(d.amount, 0), reason: freason, at: iso(), nexus_payment_id: d.nexus_payment_id };
+            /* NOTE: no 'received' amount on this flag — the Nexus v1
+             * payment detail carries the payment amount (== expected),
+             * not the SMS amount; the SMS amount is visible in the
+             * Nexus panel under SMS Events. Do not invent one here. */
+            return dbPatch('/deposits/' + d.id, { auto_verify_flag: flag }).then(function () {
+              audit('nexus_verify.' + freason, 'nexus-verify',
+                'deposit ' + d.id + ' (' + d.txnid + ') Nexus mismatch: ' + freason + ' — NOT credited, flagged for manual review');
+              out.flagged++;
+            });
+          }
+          out.left_pending++;
+          return;
+        }
+        /* SMS_MATCHED but not credited (Nexus auto-approve off) or any
+         * other status: a match without a credit is not an approval. */
+        audit('nexus_verify.no_decision', 'nexus-verify',
+          'deposit ' + d.id + ' Nexus status ' + det.status + ' — left pending');
+        out.left_pending++;
+      });
+    });
+  }).catch(function () { out.left_pending++; });
+}
 
 /* ---------------- v4.0 AUTO VERIFY HELPERS ----------------
  * SMS-match verification for personal-number payments. No bKash/Nagad/
