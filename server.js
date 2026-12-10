@@ -410,6 +410,20 @@ function idemStore(key, result) {
     { key: key, result: result, created_at: iso() }).catch(function () {});
 }
 
+/* Withdraw dedupe lock: serializes the duplicate-check + create section
+ * for identical withdraw requests (same user/amount/method/mobile, or
+ * same idempotency key) so a Volley retry racing the first request
+ * cannot slip between the check and the insert. Single Node process
+ * (Render runs one instance of this service), so an in-process promise
+ * chain is enough; a failed request never poisons the chain. */
+var withdrawLocks = {};
+function withWithdrawLock(key, fn) {
+  var prev = withdrawLocks[key] || Promise.resolve();
+  var p = prev.then(fn, fn);
+  withdrawLocks[key] = p.catch(function () {});
+  return p;
+}
+
 /* ---------------- HMAC / header auth ---------------- */
 function hmacSign(data, key) {
   return crypto.createHmac('sha256', key).update(data, 'utf8').digest('base64');
@@ -1673,6 +1687,39 @@ var userHandlers = {
           if (blocked) { return; }
           return idemCheck(idemKey).then(function (prev) {
           if (prev) { return ok(res, prev); }
+          /* Duplicate guard — the app sends NO idempotency key, so a
+           * Volley retry (~2.5s, Render cold start) used to race past
+           * idemCheck (empty key = no-op) and create a SECOND pending
+           * withdrawal + hold (OWNER 2026-12-10: two ৳500 Nagad rows
+           * 2s apart, held ৳500 -> ৳1500). If an identical PENDING
+           * withdrawal (same user + amount + method + mobile) was
+           * created within the last 120s, return it in the same shape
+           * as a fresh success. Serialized per dedupe key
+           * (withWithdrawLock) so the retry cannot slip between the
+           * check and the insert. A deliberate identical request
+           * >120s later still creates a new row. */
+          var dedupeKey = idemKey ? ('idem:' + idemKey) : ('wd:' + u.id + '|' + amount + '|' + method + '|' + mobile);
+          return withWithdrawLock(dedupeKey, function () {
+          var dupCheck = idemKey ? Promise.resolve(null) : dbList('/withdrawals').then(function (all) {
+            var now = Date.now(), found = null;
+            all.forEach(function (x) {
+              if (found) { return; }
+              if (x.user_id === u.id && x.status === 'pending' &&
+                  num(x.amount, 0) === amount && x.method === method &&
+                  String(x.mobile_number || '') === mobile) {
+                var age = now - Date.parse(x.created_at || '');
+                if (!isNaN(age) && age >= 0 && age <= 120000) { found = x; }
+              }
+            });
+            return found;
+          });
+          return dupCheck.then(function (dup) {
+          if (dup) {
+            var dupResult = { message: 'Withdraw request submitted', withdraw_id: dup.id,
+              id: dup.id, amount: dup.amount, status: 'pending',
+              data: dataForApp({ user_id: numId(u.id), txnid: dup.id, amount: dup.amount }, u._app) };
+            return ok(res, dupResult);
+          }
           var w = walletOf(u);
           if (amount > w.withdrawableamount) {
             return errJson(res, 400, 'Insufficient withdrawable balance');
@@ -1701,24 +1748,44 @@ var userHandlers = {
               return idemStore(idemKey, result).then(function () { ok(res, result); });
             });
           });
+          });
+          });
         });
         });
       });
     });
   },
 
-  /* GET /get_myhistory.php — Bearer */
+  /* GET /get_myhistory.php — Bearer.
+   * Statuses are mapped at READ time (stored tx rows carry no status):
+   * withdraw_hold = the withdrawal is still pending, so it must NOT
+   * show as Complete; every other tx type is a completed movement.
+   * Pending deposits have no tx row until approval, so they are
+   * merged in as synthetic pending rows from /deposits. Approved
+   * deposits already have a real tx row and are never doubled. */
   'GET /get_myhistory.php': function (req, res) {
     return requireAuth(req, res).then(function (u) {
       if (!u) { return; }
-      return dbList('/transactions').then(function (all) {
-        var mine = all.filter(function (t) { return t.user_id === u.id; });
-        mine.sort(function (a, b) { return String(b.created_at || '').localeCompare(String(a.created_at || '')); });
+      return Promise.all([dbList('/transactions'), dbList('/deposits')]).then(function (r) {
+        var mine = r[0].filter(function (t) { return t.user_id === u.id; });
+        var HIST_STATUS = { withdraw_hold: 'pending', deposit: 'completed',
+          deposit_bonus: 'completed', match_join: 'completed', match_refund: 'completed',
+          prize: 'completed', withdraw: 'completed', withdraw_release: 'completed' };
         var hist = mine.map(function (t) {
           return { id: t.id, type: t.type, amount: t.amount, balance_after: t.balance_after,
-            note: t.note || '', reference: t.reference || '', status: t.status || 'completed',
+            note: t.note || '', reference: t.reference || '',
+            status: HIST_STATUS[t.type] || t.status || 'completed',
             created_at: t.created_at || '', date: t.created_at || '' };
         });
+        var balNow = walletOf(u).balance;
+        r[1].forEach(function (d) {
+          if (d.user_id === u.id && d.status === 'pending') {
+            hist.push({ id: d.id, type: 'deposit', amount: d.amount, balance_after: balNow,
+              note: 'Deposit pending verification', reference: d.txnid || '',
+              status: 'pending', created_at: d.created_at || '', date: d.created_at || '' });
+          }
+        });
+        hist.sort(function (a, b) { return String(b.created_at || '').localeCompare(String(a.created_at || '')); });
         ok(res, { history: hist, transactions: hist, total: hist.length });
       });
     });
